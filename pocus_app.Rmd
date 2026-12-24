@@ -9,7 +9,7 @@ runtime: shiny
 library(shiny)
 source("pilot.R", local = TRUE, encoding = "UTF-8")
 
-# Keep synthetic pilot sessions separate from clinical use.
+# Keep pilot records separate from clinical use.
 root <- file.path(tools::R_user_dir("cesped_pocus", "data"), "synthetic")
 dir.create(root, recursive = TRUE, showWarnings = FALSE)
 
@@ -51,10 +51,13 @@ input[type=radio],input[type=checkbox]{transform:scale(1.25)}
 
 ```{r pilot, echo=FALSE}
 # Route each screen through a session-specific controller.
-div(class = "alert alert-warning", "Prueba local · Use solo datos ficticios")
+div(class = "alert alert-warning", "Piloto abierto · Solo datos clínicos ficticios. El almacenamiento es temporal.")
 uiOutput("screen")
-# Store only synthetic drafts and submissions in the local preview.
+# Store only synthetic drafts and submissions in the temporary pilot workspace.
+reader_name <- reactiveVal(NULL)
 owner <- reactiveVal(NULL)
+# Keep drafts separate by the name and evaluator chosen at entry.
+draft_path <- function() path_for(paste0("draft_", digest::digest(tolower(reader_name()))))
 active <- reactiveVal(NULL)
 revision <- reactiveVal(0)
 review <- reactiveVal(NULL)
@@ -67,13 +70,23 @@ completed <- reactive({
 
 # Use fresh input identifiers whenever an examination opens.
 start_exam <- function(exam, answers = list(), seconds = 0) {
+  exam$tipo_acceso <- "invitado"
+  exam$nombre_evaluador <- reader_name()
+  exam$etiqueta_evaluador <- paste("Evaluador", owner())
   active(list(exam = exam, saved = answers, seconds = seconds,
               prefix = paste0("q", revision(), "_")))
 }
 observeEvent(input$enter, {
-  req(input$reader %in% as.character(1:3))
+  req(is.null(owner()))
+  first <- trimws(input$first_name)
+  last <- trimws(input$last_name)
+  if (!isTRUE(nzchar(first)) || !isTRUE(nzchar(last)) || !isTRUE(input$reader %in% as.character(1:3))) {
+    showNotification("Ingrese nombre, apellido y evaluador.", type = "error")
+    return()
+  }
+  reader_name(paste(first, last))
   owner(as.integer(input$reader))
-  draft <- path_for("draft")
+  draft <- draft_path()
   if (file.exists(draft)) {
     record <- readRDS(draft)
     if (!record$exam$id_archivo %in% completed()) {
@@ -94,10 +107,14 @@ observeEvent(input$open, {
 # Group the questions for narrow screens.
 output$screen <- renderUI({
   if (is.null(owner())) return(tags$section(
-    radioButtons("reader", "Evaluador de prueba", setNames(1:3, paste("Evaluador", 1:3)),
-                 selected = character(0)), actionButton("enter", "Entrar", class = "btn-primary")))
+    h2("Acceso de invitado"),
+    p("Piloto sin contraseña. Para retomar su borrador, ingrese el mismo nombre, apellido y evaluador."),
+    textInput("first_name", "Nombre"),
+    textInput("last_name", "Apellido"),
+    radioButtons("reader", "Evaluador", setNames(1:3, paste("Evaluador", 1:3)),
+                 selected = character(0)), actionButton("enter", "Entrar como invitado", class = "btn-primary")))
   count <- length(completed())
-  status <- tagList(strong(paste("Evaluador", owner(), "·", count, "de 80 enviados")),
+  status <- tagList(p(reader_name()), strong(paste("Evaluador", owner(), "·", count, "de 80 enviados")),
                     tags$progress(value = count, max = 80, style = "width:100%"))
   current <- active()
   if (is.null(current)) return(tagList(status, tags$section(
@@ -112,6 +129,7 @@ output$screen <- renderUI({
         make_field, saved = current$saved, prefix = current$prefix))
   }
   tagList(status, h3(current$exam$id_archivo),
+          textOutput("timer"),
           group("Datos del paciente", names(questions)[1:5]),
           group("Adquisición y calidad", names(questions)[6:9]),
           group("Mediciones", names(questions)[10:15]),
@@ -133,11 +151,14 @@ answers <- reactive({
 
 # Count connected form time in the preview and checkpoint every five seconds.
 elapsed <- reactiveVal(0)
+output$timer <- renderText({
+  sprintf("Tiempo de interpretación · %.2f min", elapsed() / 60)
+})
 last_tick <- Sys.time()
 observeEvent(active(), {last_tick <<- Sys.time(); elapsed(active()$seconds)}, priority = 100)
 observe({
   req(active(), is.null(review()))
-  invalidateLater(5000, session)
+  invalidateLater(1000, session)
   now <- Sys.time()
   isolate(elapsed(elapsed() + min(5, as.numeric(difftime(now, last_tick, units = "secs")))))
   last_tick <<- now
@@ -146,8 +167,9 @@ observe({
   current <- req(active())
   values <- answers()
   if (!any(nzchar(unlist(values))) && length(current$saved)) return()
-  saveRDS(list(exam = current$exam, answers = values, seconds = elapsed()), path_for("draft"))
-  output$draft_status <- renderText("Borrador local guardado")
+  invalidateLater(5000, session)
+  saveRDS(list(exam = current$exam, answers = values, seconds = isolate(elapsed())), draft_path())
+  output$draft_status <- renderText("Borrador temporal guardado")
 })
 
 # Show the complete current form before locking the record.
@@ -168,7 +190,8 @@ observeEvent(input$check, {
       names(item[[2]])[item[[2]] == value] else value
     p(strong(item[[1]]), " — ", label)
   })
-  showModal(modalDialog(title = paste("Revisar", current$exam$id_archivo), rows,
+  showModal(modalDialog(title = paste("Revisar", current$exam$id_archivo),
+    p(sprintf("Tiempo de interpretación · %.2f min", elapsed() / 60)), rows,
     footer = tagList(actionButton("edit", "Volver"), actionButton("submit", "Enviar y cerrar",
                                                                   class = "btn-primary"))))
 })
@@ -183,11 +206,14 @@ observeEvent(input$submit, {
   current <- req(active())
   values <- req(review())
   target <- path_for(current$exam$id_archivo)
-  req(!file.exists(target))
+  if (file.exists(target)) {
+    showNotification("Este estudio ya se envió.", type = "error")
+    return()
+  }
   record <- c(current$exam, encode_answers(values),
               list(tiempo_interpretacion_min = elapsed() / 60, fecha_guardado = Sys.time()))
   saveRDS(record, target)
-  unlink(path_for("draft"))
+  unlink(draft_path())
   active(NULL)
   review(NULL)
   removeModal()
@@ -203,7 +229,7 @@ observeEvent(input$request, {
     showNotification("Verifique el identificador enviado.", type = "error")
     return()
   }
-  saveRDS(list(id_archivo = code, id_evaluador = owner(), fecha = Sys.time()),
+  saveRDS(list(id_archivo = code, id_evaluador = owner(), nombre_evaluador = reader_name(), fecha = Sys.time()),
           path_for(paste0("correction_", code)))
   showNotification("Solicitud registrada para administración")
 })

@@ -32,24 +32,24 @@ server <- function(input, output, session) {
   eval(parse(text = lines), envir = environment())
 }
 testServer(server, {
-  session$setInputs(reader = "1", enter = 1)
+  session$setInputs(first_name = "Ana", last_name = "Prueba", reader = "1", enter = 1)
   session$setInputs(code = "SWP004", open = 1)
   stopifnot(!is.null(output$screen), active()$exam$id_archivo == "SWP004")
   session$setInputs(q0_edad = 55)
 })
 testServer(server, {
-  session$setInputs(reader = "1", enter = 1)
+  session$setInputs(first_name = "Ana", last_name = "Prueba", reader = "1", enter = 1)
   stopifnot(active()$saved$edad == "55")
   values <- lapply(exam_questions(active()$exam), function(x) "1")
   names(values) <- paste0("q0_", names(values))
   do.call(session$setInputs, values)
   session$setInputs(check = 1)
-  stopifnot(length(review()) == 16)
+  stopifnot(length(review()) == 16, grepl("min", output$timer), active()$exam$nombre_evaluador == "Ana Prueba")
   session$setInputs(submit = 1)
   stopifnot(is.null(active()), length(completed()) == 1)
 })
 testServer(server, {
-  session$setInputs(reader = "1", enter = 1)
+  session$setInputs(first_name = "Ana", last_name = "Prueba", reader = "1", enter = 1)
   session$setInputs(code = "SWP004", open = 1)
   stopifnot(is.null(active()), identical(completed(), "SWP004"))
   session$setInputs(request_code = "SWP004", request = 1)
