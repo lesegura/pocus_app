@@ -1,4 +1,8 @@
-.Rproj.user
-.Rhistory
-.RData
-.Ruserdata
+# Only reviewed source files belong in this repository.
+*
+!.gitignore
+!pocus_app.Rproj
+!README.md
+!pocus_app.Rmd
+!pilot.R
+!test_pilot.R

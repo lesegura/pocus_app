@@ -1,0 +1,210 @@
+---
+title: "CESPEd | Evaluación ecocardiográfica"
+output: html_document
+runtime: shiny
+---
+
+```{r setup, include=FALSE}
+# Load shared study definitions for each Shiny session.
+library(shiny)
+source("pilot.R", local = TRUE, encoding = "UTF-8")
+
+# Keep synthetic pilot sessions separate from clinical use.
+root <- file.path(tools::R_user_dir("cesped_pocus", "data"), "synthetic")
+dir.create(root, recursive = TRUE, showWarnings = FALSE)
+
+# Create a mobile-friendly control with no preselected clinical response.
+make_field <- function(question, key, saved, prefix) {
+  id <- paste0(prefix, key)
+  value <- if (is.null(saved[[key]])) "" else saved[[key]]
+  if (length(question) == 2) {
+    choices <- question[[2]]
+    if (can_skip(key)) choices <- c(choices, "No evaluable" = "NE")
+    return(radioButtons(id, question[[1]], choices, selected = value, inline = TRUE))
+  }
+
+  # Hide numeric entry when a measurement is unavailable.
+  number <- numericInput(id, question[[1]], if (value %in% c("", "NE")) NA else as.numeric(value),
+                         min = 0, step = "any")
+  if (!can_skip(key)) return(number)
+  tagList(tags$strong(question[[1]]),
+          checkboxInput(paste0(id, "_ne"), "No evaluable", value == "NE"),
+          conditionalPanel(sprintf("!input.%s_ne", id),
+                           numericInput(id, NULL, number_value(value), min = 0, step = "any")))
+}
+
+# Restore a numeric draft without turning empty fields into zeros.
+number_value <- function(value) if (value %in% c("", "NE")) NA_real_ else as.numeric(value)
+```
+
+<style>
+body{background:#eff4f5;color:#163849;font:16px system-ui;padding:12px}
+.main-container{max-width:620px!important}
+h1{font-size:24px;font-weight:700} h2{font-size:20px;margin:0 0 16px}
+section{background:white;padding:16px;border-radius:12px;margin:14px 0}
+.btn-primary{background:#086b65;border:0} .btn,.form-control{min-height:46px;font-size:16px}
+.form-group{width:100%!important} .radio-inline,.checkbox label{padding-top:9px;min-height:40px}
+.radio-inline+.radio-inline{margin-left:0} .radio-inline{margin-right:16px}
+input[type=radio],input[type=checkbox]{transform:scale(1.25)}
+.btn{white-space:normal;margin:4px 0} .progress-bar{background:#086b65}
+</style>
+
+```{r pilot, echo=FALSE}
+# Route each screen through a session-specific controller.
+div(class = "alert alert-warning", "Prueba local · Use solo datos ficticios")
+uiOutput("screen")
+# Store only synthetic drafts and submissions in the local preview.
+owner <- reactiveVal(NULL)
+active <- reactiveVal(NULL)
+revision <- reactiveVal(0)
+review <- reactiveVal(NULL)
+path_for <- function(name) file.path(root, paste0(owner(), "_", name, ".rds"))
+completed <- reactive({
+  revision()
+  sub("^[0-9]_(SWP[0-9]+).rds$", "\\1",
+      list.files(root, pattern = paste0("^", owner(), "_SWP[0-9]{3}[.]rds$")))
+})
+
+# Use fresh input identifiers whenever an examination opens.
+start_exam <- function(exam, answers = list(), seconds = 0) {
+  active(list(exam = exam, saved = answers, seconds = seconds,
+              prefix = paste0("q", revision(), "_")))
+}
+observeEvent(input$enter, {
+  req(input$reader %in% as.character(1:3))
+  owner(as.integer(input$reader))
+  draft <- path_for("draft")
+  if (file.exists(draft)) {
+    record <- readRDS(draft)
+    if (!record$exam$id_archivo %in% completed()) {
+      start_exam(record$exam, record$answers, record$seconds)
+    }
+  }
+})
+observeEvent(input$open, {
+  req(owner(), is.null(active()))
+  exam <- identify_exam(input$code, owner())
+  if (is.null(exam) || exam$id_archivo %in% completed()) {
+    showNotification("Identificador fuera de su asignación o ya enviado.", type = "error")
+    return()
+  }
+  start_exam(exam)
+})
+
+# Group the questions for narrow screens.
+output$screen <- renderUI({
+  if (is.null(owner())) return(tags$section(
+    radioButtons("reader", "Evaluador de prueba", setNames(1:3, paste("Evaluador", 1:3)),
+                 selected = character(0)), actionButton("enter", "Entrar", class = "btn-primary")))
+  count <- length(completed())
+  status <- tagList(strong(paste("Evaluador", owner(), "·", count, "de 80 enviados")),
+                    tags$progress(value = count, max = 80, style = "width:100%"))
+  current <- active()
+  if (is.null(current)) return(tagList(status, tags$section(
+    if (count == 80) "Evaluaciones completadas" else tagList(
+      textInput("code", "Identificador del estudio", placeholder = "SWP001"),
+      actionButton("open", "Abrir evaluación", class = "btn-primary")),
+    hr(), textInput("request_code", "Solicitar corrección de un estudio enviado"),
+    actionButton("request", "Registrar solicitud"))))
+  fields <- exam_questions(current$exam)
+  group <- function(title, keys) {
+    tags$section(h2(title), purrr::imap(fields[intersect(keys, names(fields))],
+        make_field, saved = current$saved, prefix = current$prefix))
+  }
+  tagList(status, h3(current$exam$id_archivo),
+          group("Datos del paciente", names(questions)[1:5]),
+          group("Adquisición y calidad", names(questions)[6:9]),
+          group("Mediciones", names(questions)[10:15]),
+          group("Hallazgos", names(questions)[16:17]),
+          textOutput("draft_status"),
+          actionButton("check", "Revisar respuestas", class = "btn-primary"))
+})
+
+# Collect only the fields for this examination.
+answers <- reactive({
+  current <- req(active())
+  purrr::imap(exam_questions(current$exam), function(question, key) {
+    id <- paste0(current$prefix, key)
+    if (isTRUE(input[[paste0(id, "_ne")]]) && can_skip(key) && length(question) == 1) return("NE")
+    value <- input[[id]]
+    if (is.null(value) || is.na(value)) "" else as.character(value)
+  })
+})
+
+# Count connected form time in the preview and checkpoint every five seconds.
+elapsed <- reactiveVal(0)
+last_tick <- Sys.time()
+observeEvent(active(), {last_tick <<- Sys.time(); elapsed(active()$seconds)}, priority = 100)
+observe({
+  req(active(), is.null(review()))
+  invalidateLater(5000, session)
+  now <- Sys.time()
+  isolate(elapsed(elapsed() + min(5, as.numeric(difftime(now, last_tick, units = "secs")))))
+  last_tick <<- now
+})
+observe({
+  current <- req(active())
+  values <- answers()
+  if (!any(nzchar(unlist(values))) && length(current$saved)) return()
+  saveRDS(list(exam = current$exam, answers = values, seconds = elapsed()), path_for("draft"))
+  output$draft_status <- renderText("Borrador local guardado")
+})
+
+# Show the complete current form before locking the record.
+observeEvent(input$check, {
+  current <- req(active())
+  values <- answers()
+  valid <- purrr::imap_lgl(values, valid_answer)
+  if (!all(valid)) {
+    key <- names(values)[which(!valid)[1]]
+    showNotification(paste("Revise", questions[[key]][[1]]), type = "error")
+    return()
+  }
+  elapsed(elapsed() + min(5, as.numeric(difftime(Sys.time(), last_tick, units = "secs"))))
+  review(values)
+  rows <- purrr::imap(values, function(value, key) {
+    item <- questions[[key]]
+    label <- if (value == "NE") "No evaluable" else if (length(item) == 2)
+      names(item[[2]])[item[[2]] == value] else value
+    p(strong(item[[1]]), " — ", label)
+  })
+  showModal(modalDialog(title = paste("Revisar", current$exam$id_archivo), rows,
+    footer = tagList(actionButton("edit", "Volver"), actionButton("submit", "Enviar y cerrar",
+                                                                  class = "btn-primary"))))
+})
+observeEvent(input$edit, {
+  last_tick <<- Sys.time()
+  review(NULL)
+  removeModal()
+})
+
+# Save once and clear the visible form. Never load a submitted record.
+observeEvent(input$submit, {
+  current <- req(active())
+  values <- req(review())
+  target <- path_for(current$exam$id_archivo)
+  req(!file.exists(target))
+  record <- c(current$exam, encode_answers(values),
+              list(tiempo_interpretacion_min = elapsed() / 60, fecha_guardado = Sys.time()))
+  saveRDS(record, target)
+  unlink(path_for("draft"))
+  active(NULL)
+  review(NULL)
+  removeModal()
+  revision(revision() + 1)
+  showNotification("Evaluación enviada")
+})
+
+# Queue a correction for the administrator without reopening any results.
+observeEvent(input$request, {
+  req(owner(), is.null(active()))
+  code <- toupper(trimws(input$request_code))
+  if (!code %in% completed()) {
+    showNotification("Verifique el identificador enviado.", type = "error")
+    return()
+  }
+  saveRDS(list(id_archivo = code, id_evaluador = owner(), fecha = Sys.time()),
+          path_for(paste0("correction_", code)))
+  showNotification("Solicitud registrada para administración")
+})
+```
