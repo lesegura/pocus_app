@@ -1,5 +1,5 @@
 ---
-title: "CESPEd | Evaluación ecocardiográfica"
+title: "Evaluación ecocardiográfica"
 output: html_document
 runtime: shiny
 ---
@@ -9,9 +9,21 @@ runtime: shiny
 library(shiny)
 source("pilot.R", local = TRUE, encoding = "UTF-8")
 
-# Keep pilot records separate from clinical use.
-root <- file.path(tools::R_user_dir("cesped_pocus", "data"), "synthetic")
-dir.create(root, recursive = TRUE, showWarnings = FALSE)
+# Keep the temporary public demo isolated from any future clinical records.
+source("excel.R", local = TRUE, encoding = "UTF-8")
+source("storage.R", local = TRUE, encoding = "UTF-8")
+root <- file.path("..", "pocus_data")
+storage_label <- "Dropbox local"
+if (file.exists("private_config.rds")) {
+  storage_label <- "Dropbox"
+  storage <- dropbox_store(readRDS("private_config.rds"))
+} else {
+  if (Sys.getenv("USERPROFILE") == "") {
+    root <- file.path(tools::R_user_dir("cesped_pocus", "data"), "public_demo")
+    storage_label <- "Almacenamiento temporal. Descargue sus datos antes de salir."
+  }
+  storage <- local_store(root)
+}
 
 # Create a mobile-friendly control with no preselected clinical response.
 make_field <- function(question, key, saved, prefix) {
@@ -51,7 +63,17 @@ input[type=radio],input[type=checkbox]{transform:scale(1.25)}
 
 ```{r pilot, echo=FALSE}
 # Route each screen through a session-specific controller.
-div(class = "alert alert-warning", "Piloto abierto · Solo datos clínicos ficticios. El almacenamiento es temporal.")
+div(class = "alert alert-warning",
+    strong("Piloto público · Use solo nombres y datos ficticios."),
+    p("Cualquier visitante puede descargar todas las evaluaciones enviadas, incluidos los nombres."),
+    storage_label)
+downloadButton("download_excel", "Descargar Excel", class = "btn-primary")
+# Export only the final pilot records, never pending drafts or correction requests.
+output$download_excel <- downloadHandler(
+  filename = function() paste0("pocus_piloto_", Sys.Date(), ".xlsx"),
+  contentType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  content = function(file) export_workbook(storage, file)
+)
 uiOutput("screen")
 # Store only synthetic drafts and submissions in the temporary pilot workspace.
 reader_name <- reactiveVal(NULL)
@@ -61,12 +83,21 @@ draft_path <- function() path_for(paste0("draft_", digest::digest(tolower(reader
 active <- reactiveVal(NULL)
 revision <- reactiveVal(0)
 review <- reactiveVal(NULL)
-path_for <- function(name) file.path(root, paste0(owner(), "_", name, ".rds"))
-completed <- reactive({
-  revision()
-  sub("^[0-9]_(SWP[0-9]+).rds$", "\\1",
-      list.files(root, pattern = paste0("^", owner(), "_SWP[0-9]{3}[.]rds$")))
-})
+# Block on failed storage operations without exposing private API details.
+safe_storage <- function(operation) {
+  tryCatch(operation, error = function(e) {
+    showNotification("No se pudo confirmar el acceso al almacenamiento. Vuelva a intentarlo.",
+                     type = "error", duration = 10)
+    req(FALSE)
+  })
+}
+path_for <- function(name) paste0(owner(), "_", name, ".json")
+completed <- reactiveVal(character())
+list_completed <- function(id) {
+  keys <- safe_storage(storage$files())
+  selected <- grep(paste0("^", id, "_SWP[0-9]{3}[.]json$"), keys, value = TRUE)
+  substr(selected, 3, 8)
+}
 
 # Use fresh input identifiers whenever an examination opens.
 start_exam <- function(exam, answers = list(), seconds = 0) {
@@ -85,13 +116,14 @@ observeEvent(input$enter, {
     return()
   }
   reader_name(paste(first, last))
-  owner(as.integer(input$reader))
-  draft <- draft_path()
-  if (file.exists(draft)) {
-    record <- readRDS(draft)
-    if (!record$exam$id_archivo %in% completed()) {
-      start_exam(record$exam, record$answers, record$seconds)
-    }
+  id <- as.integer(input$reader)
+  existing <- list_completed(id)
+  key <- paste0(id, "_draft_", digest::digest(tolower(reader_name())), ".json")
+  record <- if (key %in% safe_storage(storage$files())) safe_storage(storage$read(key)) else NULL
+  completed(existing)
+  owner(id)
+  if (!is.null(record) && !record$exam$id_archivo %in% existing) {
+    start_exam(record$exam, record$answers, record$seconds)
   }
 })
 observeEvent(input$open, {
@@ -168,8 +200,9 @@ observe({
   values <- answers()
   if (!any(nzchar(unlist(values))) && length(current$saved)) return()
   invalidateLater(5000, session)
-  saveRDS(list(exam = current$exam, answers = values, seconds = isolate(elapsed())), draft_path())
-  output$draft_status <- renderText("Borrador temporal guardado")
+  draft <- list(exam = current$exam, answers = values, seconds = isolate(elapsed()))
+  ok <- tryCatch(storage$write(draft_path(), draft), error = function(e) FALSE)
+  output$draft_status <- renderText(if (ok) "Borrador guardado" else "Error al guardar. Reintentando…")
 })
 
 # Show the complete current form before locking the record.
@@ -206,14 +239,15 @@ observeEvent(input$submit, {
   current <- req(active())
   values <- req(review())
   target <- path_for(current$exam$id_archivo)
-  if (file.exists(target)) {
-    showNotification("Este estudio ya se envió.", type = "error")
-    return()
-  }
   record <- c(current$exam, encode_answers(values),
               list(tiempo_interpretacion_min = elapsed() / 60, fecha_guardado = Sys.time()))
-  saveRDS(record, target)
-  unlink(draft_path())
+  if (!safe_storage(storage$write(target, record, replace = FALSE))) {
+    showNotification("El estudio ya está registrado. Recargue la página.", type = "error")
+    return()
+  }
+  completed(c(completed(), current$exam$id_archivo))
+  tryCatch(storage$remove(draft_path()), error = function(e)
+    showNotification("Enviado. No se pudo eliminar el borrador.", type = "warning"))
   active(NULL)
   review(NULL)
   removeModal()
@@ -229,8 +263,9 @@ observeEvent(input$request, {
     showNotification("Verifique el identificador enviado.", type = "error")
     return()
   }
-  saveRDS(list(id_archivo = code, id_evaluador = owner(), nombre_evaluador = reader_name(), fecha = Sys.time()),
-          path_for(paste0("correction_", code)))
+  request <- list(id_archivo = code, id_evaluador = owner(),
+                  nombre_evaluador = reader_name(), fecha = Sys.time())
+  req(safe_storage(storage$write(path_for(paste0("correction_", code)), request)))
   showNotification("Solicitud registrada para administración")
 })
 ```

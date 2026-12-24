@@ -1,26 +1,37 @@
-# CESPEd POCUS pilot
+# Evaluación ecocardiográfica
 
-Open guest pilot at https://luisepisegura.shinyapps.io/pocus-app-demo/ for synthetic records only. In RStudio open pocus_app.Rproj and run
-pocus_app.Rmd with Run Document. Requires shiny, purrr, rmarkdown, knitr and Pandoc.
-Run Rscript test_pilot.R from the project directory for synthetic checks.
+[Open the public pilot](https://luisepisegura.shinyapps.io/pocus-app-demo/).
+Use fictional names and synthetic clinical values only. Anyone can download
+submitted records including names. No authentication is provided. Use one device
+per evaluator. The same name and evaluator selection may restore a draft.
 
-Use one session per evaluator. Use the same first name, surname and evaluator number to resume a temporary draft.
-Evaluators 1, 2 and 3 enter SWP001–080, SWP081–160 and SWP161–240 respectively.
-The final digit sequence maps blocks of four to one patient. Assessment codes
-1–3 denote POCUS and 4 denotes transthoracic. Acquisition time is omitted for 4.
-The original sequence and form can reveal modality. Review is limited to the
-current exam. External videos and their labels remain outside the app.
+## Study workflow
 
-This preview uses an estimated connected form duration in minutes, including idle
-time and excluding review. It checkpoints roughly every five seconds.
-Unavailable measurements and findings use numeric NA with a _no_evaluable flag.
-Local synthetic RDS files live under file.path(tools::R_user_dir("cesped_pocus",
-"data"), "synthetic"). An administrator can inspect correction_ requests there
-and follow up separately. Requests do not change submitted records.
+Enter SWP001–080 for Evaluador 1, SWP081–160 for Evaluador 2 or SWP161–240
+for Evaluador 3. Each group of four maps to one patient. Assessments 1–3 are
+POCUS. The fourth is transthoracic, without acquisition time. The interpretation
+timer reports connected form time in minutes, excluding the review screen.
+Sequential identifiers can reveal modality. Videos remain outside this app.
 
-Do not enter clinical records. Guest name and evaluator selection are
-not authentication. Local files do not support concurrent writers or durable
-cloud storage. Configure authenticated evaluator identities, persistent private
-storage and an administrator workflow before clinical use. Keep all real records,
-credentials and deployment settings outside this repository.
-The hosted pilot uses temporary instance storage. Restarts and redeployments can erase all progress. Guest names are self-reported and anyone who knows the same name and evaluator can access a draft. No Dropbox connection is configured. Retire guest access before enrolling real participants. Deploy only pocus_app.Rmd and pilot.R.
+## Storage and export
+
+The public shinyapps.io pilot currently uses temporary server storage. Restarts,
+redeployments and different server instances can lose or split data. Download
+the workbook before exiting. The public download includes submitted evaluations
+and a Spanish codebook. Blank measurements with a corresponding flag of 1
+mean No evaluable. With no submissions the workbook contains headers and the codebook.
+
+On the project Windows computer Run Document uses ../pocus_data beside the Git
+repository in the locally synchronized Dropbox folder. These records are separate
+from the hosted demo. The Dropbox API adapter requires an authorized account
+and private offline configuration. It has been tested with simulated responses.
+Do not put secrets in this repository. Never point the public app at clinical
+records. Establish individual authentication, restrict exports and retire the
+guest pilot before clinical use.
+
+## Development
+
+Open pocus_app.Rproj and run pocus_app.Rmd. Packages include shiny, rmarkdown,
+knitr, digest, purrr, jsonlite, httr2 and writexl. Tests additionally use readxl.
+Run Rscript test_pilot.R with Pandoc on PATH. The tests use temporary storage.
+Deploy only pocus_app.Rmd, pilot.R, excel.R and storage.R for the temporary pilot.

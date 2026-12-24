@@ -27,6 +27,8 @@ script <- tempfile(fileext = ".R")
 knitr::purl("pocus_app.Rmd", output = script, quiet = TRUE)
 lines <- readLines(script, encoding = "UTF-8")
 sandbox <- tempfile()
+lines[startsWith(lines, "if (file.exists")] <- "if (FALSE) {"
+lines[startsWith(lines, "  if (Sys.getenv")] <- "  if (FALSE) {"
 lines[startsWith(lines, "root <-")] <- "root <- sandbox"
 server <- function(input, output, session) {
   eval(parse(text = lines), envir = environment())
@@ -53,6 +55,64 @@ testServer(server, {
   session$setInputs(code = "SWP004", open = 1)
   stopifnot(is.null(active()), identical(completed(), "SWP004"))
   session$setInputs(request_code = "SWP004", request = 1)
-  stopifnot(file.exists(path_for("correction_SWP004")))
+  stopifnot(path_for("correction_SWP004") %in% storage$files())
 })
+# Ensure a duplicate never changes the initial submitted record.
+source("storage.R")
+store <- local_store(sandbox)
+stopifnot(!store$write("1_SWP004.json", list(test = TRUE), replace = FALSE),
+          store$read("1_SWP004.json")$nombre_evaluador == "Ana Prueba")
 message("Synthetic Shiny workflow passed.")
+
+# Simulate the Dropbox endpoints without a network connection or real secrets.
+responses <- list(
+  list(200, '{"access_token":"test","expires_in":14400}'),
+  list(200, '{"entries":[{"name":"1_SWP001.json"}],"has_more":true,"cursor":"test"}'),
+  list(200, '{"entries":[],"has_more":false}'),
+  list(200, '{"name":"1_SWP001.json"}'),
+  list(409, '{"error_summary":"path/conflict/file/"}'),
+  list(200, '{"name":"Médico"}'),
+  list(409, '{"error_summary":"path/not_found/"}'),
+  list(200, '{}'),
+  list(503, '{}')
+)
+mock_request <- function(request) {
+  result <- responses[[1]]
+  responses <<- responses[-1]
+  httr2::response(status_code = result[[1]], headers = list("content-type" = "application/json"),
+                  body = charToRaw(result[[2]]))
+}
+remote <- dropbox_store(list(key = "test", refresh = "test"), mock_request)
+key <- "1_SWP001.json"
+stopifnot(identical(remote$files(), key),
+          remote$write(key, list(x = 1), FALSE),
+          !remote$write(key, list(x = 2), FALSE),
+          remote$read(key)$name == "Médico",
+          is.null(remote$read(key)))
+invisible(remote$remove(key))
+stopifnot(inherits(try(remote$files(), silent = TRUE), "try-error"),
+          !length(responses))
+message("Simulated Dropbox API tests passed.")
+# Round-trip two synthetic modalities and verify exclusions, types and labels.
+source("excel.R", encoding = "UTF-8")
+pocus <- store$read("1_SWP004.json")
+pocus$id_archivo <- "SWP001"
+pocus$tipo_evaluacion <- 1
+pocus$tiempo_min <- 4.25
+pocus$ddvi <- NA_real_
+pocus$ddvi_no_evaluable <- 1
+pocus$nombre_evaluador <- "María Prueba"
+stopifnot(store$write("1_SWP001.json", pocus), store$write("1_draft_test.json", pocus))
+workbook <- tempfile(fileext = ".xlsx")
+export_workbook(store, workbook)
+table_data <- readxl::read_excel(workbook)
+dictionary <- readxl::read_excel(workbook, sheet = "Diccionario")
+stopifnot(nrow(table_data) == 2, identical(table_data$id_archivo, c("SWP001", "SWP004")),
+          is.na(table_data$ddvi[1]), table_data$ddvi_no_evaluable[1] == 1,
+          table_data$nombre_evaluador[1] == "María Prueba", table_data$tiempo_min[1] == 4.25,
+          is.na(table_data$tiempo_min[2]), !anyNA(table_data$fecha_guardado_utc),
+          setequal(names(table_data), dictionary$variable))
+message("Excel round-trip passed.")
+export_workbook(local_store(tempfile()), workbook)
+stopifnot(nrow(readxl::read_excel(workbook)) == 0)
+message("Empty workbook passed.")
