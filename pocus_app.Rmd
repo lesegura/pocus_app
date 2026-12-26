@@ -109,6 +109,7 @@ section h2 {color:#086b65;line-height:1.35}
 .measure{border-bottom:1px solid #e3edee;font-size:14px;padding:8px 0}
 .measure strong{overflow-wrap:anywhere}
 @media(min-width:850px){.main-container:has(#record_panel){max-width:990px!important}.filters{grid-template-columns:repeat(3,1fr)}.metrics{grid-template-columns:repeat(4,1fr)}}
+.view_group h3,.modal-body h5 {font-size:17px;font-weight:600;color:#163849;margin:20px 0 8px}
 </style>
 
 ```{r pilot, echo=FALSE}
@@ -396,11 +397,17 @@ autofill <- function(control, purpose) {
 }
 # Keep the underlying view code unchanged for skip rules and analysis.
 section_title <- function(title) {
-  if (title == "VPEL · Pericardio y segmentos") return("Pericardio y segmentos · Ventana paraesternal eje largo")
+  # The two nested headings omit their shared view name.
   if (title == "VPEL · Eje largo") return("Ventana paraesternal eje largo")
   title <- sub("^VPEC · ", "Ventana paraesternal eje corto · ", title)
   title <- sub("^VSC · ", "Ventana subcostal · ", title)
   sub("^VPEL · ", "", title)
+}
+
+long_axis_groups <- c("VPEL · Mediciones y función", "VPEL · Pericardio y segmentos")
+
+review_heading <- function(title) {
+  if (title %in% long_axis_groups) h5(section_title(title)) else h4(section_title(title))
 }
 
 output$screen <- renderUI({
@@ -428,15 +435,21 @@ output$screen <- renderUI({
   fields <- exam_questions(current$exam)
   # Keep views in codebook order and use distinct labels for repeated findings.
   sections <- unique(spec[names(fields), "section"])
-  panels <- lapply(sections, function(title) {
+  # Keep long-axis measurements and pericardial findings inside the first card.
+  group_fields <- function(title) {
     keys <- intersect(spec$key[spec$section == title], names(fields))
-    panel <- tags$section(h2(section_title(title)), purrr::imap(fields[keys], make_field,
-                                                 saved = current$saved, prefix = current$prefix))
-    # Hide entire follow-up sections when their required windows are absent.
-    required <- parents(keys[1])
-    if (!length(required)) return(panel)
-    rule <- paste(sprintf("input.%s%s === '1'", current$prefix, required), collapse = " && ")
-    conditionalPanel(rule, panel)
+    purrr::imap(fields[keys], make_field, saved = current$saved, prefix = current$prefix)
+  }
+  panels <- lapply(setdiff(sections, long_axis_groups), function(title) {
+    nested <- if (title == "VPEL · Eje largo") {
+      conditionalPanel(
+        sprintf("input.%svpel_visible === '1'", current$prefix),
+        lapply(long_axis_groups, function(group) {
+          div(class = "view_group", h3(section_title(group)), group_fields(group))
+        })
+      )
+    }
+    tags$section(h2(section_title(title)), group_fields(title), nested)
   })
   tagList(status, h3(current$exam$id_archivo),
           textOutput("timer"), panels,
@@ -498,7 +511,9 @@ observeEvent(input$check, {
     item <- questions[[key]]
     label <- if (value == "NE") "No evaluable" else if (length(item) == 2)
       names(item[[2]])[item[[2]] == value] else value
-    tagList(if (key %in% starts) h4(section_title(spec[key, "section"])),
+    title <- spec[key, "section"]
+    heading <- if (key %in% starts) review_heading(title)
+    tagList(heading,
             p(strong(item[[1]]), " — ", label))
   })
   showModal(modalDialog(title = paste("Revisar", current$exam$id_archivo),

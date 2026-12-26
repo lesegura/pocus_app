@@ -101,6 +101,8 @@ testServer(server, {
   do.call(session$setInputs, values)
   session$setInputs(check = 1)
   stopifnot(length(review()) == length(manual), grepl("min", output$timer), active()$exam$nombre_evaluador == "Ana Prueba")
+  # Verify both review subheadings before submission.
+  stopifnot(sum(grepl("<h5>", vapply(lapply(unique(spec[names(review()), "section"]), review_heading), as.character, character(1)), fixed = TRUE)) == 2)
   session$setInputs(submit = 1)
   stopifnot(is.null(active()), length(completed()) == 1)
 })
