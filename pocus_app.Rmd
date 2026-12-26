@@ -48,8 +48,12 @@ field_control <- function(question, key, saved, prefix) {
 # Insert the relevant definitions beside the field without exposing formulas.
 make_field <- function(question, key, saved, prefix) {
   item <- spec[key, ]
-  hint <- if (item$type %in% c("quality", "global")) {
-    tags$details(tags$summary("Criterios de evaluación"), p(item$notes))
+  hint <- if (item$type %in% c("quality", "global", "visual", "finding")) {
+    entries <- strsplit(item$notes, " | ", fixed = TRUE)[[1]]
+    tags$details(tags$summary("Criterios de evaluación"),
+      tags$ul(lapply(entries, function(entry) {
+        tags$li(tags$strong(sub(": .*", ":", entry)), " ", sub("^[^:]+: ", "", entry))
+      })))
   }
   field <- div(class = "clinical", field_control(question, key, saved, prefix), hint)
   required <- parents(key)
@@ -75,7 +79,9 @@ input[type=radio],input[type=checkbox]{transform:scale(1.25)}
 .clinical {border-top:1px solid #e0eceb;padding:14px 0}
 .clinical .form-group {margin-bottom:2px}
 .clinical summary {color:#086b65;cursor:pointer;font-size:14px}
-.clinical details p {font-size:14px;line-height:1.55;margin-top:8px}
+.clinical details ul {font-size:15px;line-height:1.5;margin:10px 0 0;padding-left:20px}
+.clinical details li+li {margin-top:10px}
+.clinical details strong,.clinical details li::marker {color:#086b65}
 section h2 {color:#086b65;line-height:1.35}
 .modal-body {max-height:60vh;overflow:auto}
 .modal-body h4 {color:#086b65;margin-top:20px}

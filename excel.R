@@ -31,7 +31,7 @@ export_dictionary <- function() {
   clinical <- data.frame(variable = spec$key, descripcion = spec$title,
                          codigo = spec$coding, vista = spec$section,
                          origen = ifelse(spec$type == "calc", "Calculada", "Formulario"),
-                         nombre_original = spec$original, definicion = spec$definition, notas = spec$notes)
+                         nombre_original = spec$original, definicion = spec$definition, notas = gsub(" | ", "\n", spec$notes, fixed = TRUE))
   clinical$origen[spec$key == "masa_vi_index"] <- "Después de unir ASC"
   clinical$notas[spec$key == "masa_vi_index"] <- "En blanco hasta unir ASC. Masa del VI (g) / ASC (m²)."
   clinical$codigo[spec$type == "visible"] <- "1 = Sí | 2 = No visible / no evaluable"

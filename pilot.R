@@ -20,7 +20,7 @@ rownames(spec) <- spec$key
 # Assign explicit codes. Visual estimates are separate from quantitative EF.
 choices <- list(
   visible = c("Sí" = 1, "No visible / no evaluable" = 2),
-  quality = c("Óptima" = 1, "Aceptable / subóptima" = 2, "Deficiente" = 3),
+  quality = c("Óptima" = 1, "Aceptable/subóptima" = 2, "Deficiente" = 3),
   finding = c("Sí" = 1, "No" = 2, "No determinable" = 3, "No evaluable" = 4),
   visual = c(">50 %" = 1, "≤50 %" = 2, "No evaluable" = 3),
   global = c(">50 %" = 1, "≤50 %" = 2, "No determinable" = 3, "No evaluable" = 4),
