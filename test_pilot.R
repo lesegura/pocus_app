@@ -113,6 +113,18 @@ testServer(server, {
   session$setInputs(request_code = "SWP004", request = 1)
   stopifnot(path_for("correction_SWP004") %in% storage$files())
 })
+# Reject credentials in personal name fields and never echo names in the header.
+testServer(server, {
+  session$setInputs(username = "evaluador1", password = "test1", login = 1)
+  session$setInputs(first_name = "evaluador1", last_name = "test1", enter = 1)
+  stopifnot(is.null(owner()), is.null(reader_name()))
+  session$setInputs(first_name = "Nombre", last_name = "test1", enter = 2)
+  stopifnot(is.null(owner()))
+  session$setInputs(first_name = "Ana", last_name = "Prueba", enter = 3)
+  session$setInputs(code = "SWP003", open = 1)
+  stopifnot(!grepl("Ana Prueba", output$screen$html),
+            grepl("Ventana paraesternal eje largo", output$screen$html))
+})
 # Check rejection, role separation and real-time status for the administrator.
 testServer(server, {
   session$setInputs(username = "administrador", password = "invalid", login = 1)

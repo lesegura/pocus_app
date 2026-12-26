@@ -354,8 +354,18 @@ observeEvent(input$enter, {
   id <- match(account(), paste0("evaluador", 1:3))
   first <- trimws(input$first_name)
   last <- trimws(input$last_name)
-  if (!isTRUE(nzchar(first)) || !isTRUE(nzchar(last))) {
-    showNotification("Ingresa tu nombre y apellido.", type = "error")
+  # Reject accidental login autofill before saving identity fields.
+  parts <- c(first, last)
+  invalid <- length(parts) != 2 || any(!nzchar(parts)) ||
+    any(tolower(parts) %in% names(accounts)) ||
+    any(grepl("[[:digit:]]", parts)) ||
+    any(vapply(parts, function(value) {
+      nchar(value, type = "bytes") == 24 && bcrypt::checkpw(value, accounts[[account()]])
+    }, logical(1)))
+  if (invalid) {
+    updateTextInput(session, "first_name", value = "")
+    updateTextInput(session, "last_name", value = "")
+    showNotification("Escribe solo tu nombre y apellido. No uses tus datos de acceso.", type = "error")
     return()
   }
   reader_parts(list(first = first, last = last))
@@ -380,21 +390,27 @@ observeEvent(input$open, {
   start_exam(exam)
 })
 
-# Group the questions for narrow screens.
+# Tell browsers which fields are credentials and which are personal names.
+autofill <- function(control, purpose) {
+  htmltools::tagQuery(control)$find("input")$addAttrs(autocomplete = purpose)$allTags()
+}
+# Keep the underlying view code unchanged for skip rules and analysis.
+section_title <- function(title) sub("^VPEL · Eje largo$", "Ventana paraesternal eje largo", title)
+
 output$screen <- renderUI({
   if (is.null(account())) return(tags$section(
     h2("Iniciar sesión"),
-    textInput("username", "Usuario"),
-    passwordInput("password", "Contraseña"),
+    autofill(textInput("username", "Usuario"), "username"),
+    autofill(passwordInput("password", "Contraseña"), "current-password"),
     actionButton("login", "Iniciar sesión", class = "btn-primary")))
   if (is_admin()) return(admin_ui())
   if (is.null(owner())) return(tags$section(
     h2("Datos del evaluador"),
-    textInput("first_name", "Nombre(s)"),
-    textInput("last_name", "Apellido(s)"),
+    autofill(textInput("first_name", "Nombre(s)"), "given-name"),
+    autofill(textInput("last_name", "Apellido(s)"), "family-name"),
     actionButton("enter", "Continuar", class = "btn-primary")))
   count <- length(completed())
-  status <- tagList(p(reader_name()), strong(paste("Evaluador", owner(), "·", count, "de 80 enviados")),
+  status <- tagList(strong(paste("Evaluador", owner(), "·", count, "de 80 enviados")),
                     tags$progress(value = count, max = 80, style = "width:100%"))
   current <- active()
   if (is.null(current)) return(tagList(status, tags$section(
@@ -408,7 +424,7 @@ output$screen <- renderUI({
   sections <- unique(spec[names(fields), "section"])
   panels <- lapply(sections, function(title) {
     keys <- intersect(spec$key[spec$section == title], names(fields))
-    panel <- tags$section(h2(title), purrr::imap(fields[keys], make_field,
+    panel <- tags$section(h2(section_title(title)), purrr::imap(fields[keys], make_field,
                                                  saved = current$saved, prefix = current$prefix))
     # Hide entire follow-up sections when their required windows are absent.
     required <- parents(keys[1])
@@ -466,7 +482,7 @@ observeEvent(input$check, {
   valid <- purrr::imap_lgl(values, valid_answer)
   if (!all(valid)) {
     key <- names(values)[which(!valid)[1]]
-    showNotification(paste("Revise", spec[key, "section"], questions[[key]][[1]]), type = "error")
+    showNotification(paste("Revise", section_title(spec[key, "section"]), questions[[key]][[1]]), type = "error")
     return()
   }
   elapsed(elapsed() + min(5, as.numeric(difftime(Sys.time(), last_tick, units = "secs"))))
@@ -476,7 +492,7 @@ observeEvent(input$check, {
     item <- questions[[key]]
     label <- if (value == "NE") "No evaluable" else if (length(item) == 2)
       names(item[[2]])[item[[2]] == value] else value
-    tagList(if (key %in% starts) h4(spec[key, "section"]),
+    tagList(if (key %in% starts) h4(section_title(spec[key, "section"])),
             p(strong(item[[1]]), " — ", label))
   })
   showModal(modalDialog(title = paste("Revisar", current$exam$id_archivo),
