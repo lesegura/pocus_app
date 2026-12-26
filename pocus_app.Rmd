@@ -397,6 +397,8 @@ autofill <- function(control, purpose) {
 # Keep the underlying view code unchanged for skip rules and analysis.
 section_title <- function(title) {
   if (title == "VPEL · Eje largo") return("Ventana paraesternal eje largo")
+  title <- sub("^VPEC · ", "Ventana paraesternal eje corto · ", title)
+  title <- sub("^VSC · ", "Ventana subcostal · ", title)
   sub("^VPEL · ", "", title)
 }
 
