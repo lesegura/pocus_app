@@ -29,11 +29,28 @@ authentication before clinical use.
 
 Run Rscript test_pilot.R with Pandoc available. Tests use temporary files.
 Use a private temporary staging directory outside Dropbox and Git. Copy
-pocus_app.Rmd, pilot.R, storage.R and excel.R there. Copy private_config.rds
+pocus_app.Rmd, pilot.R, storage.R, excel.R and codebook.tsv there. Copy private_config.rds
 from the local Windows application data directory under PocusPilot into
 the staging root as a server-only file. Never place it under www. Protect
 access to server bundles because they contain the offline authorization.
-Deploy these five files with rsconnect to pocus-app-demo, app ID 18671368,
+Deploy these six files with rsconnect to pocus-app-demo, app ID 18671368,
 with pocus_app.Rmd as primary document. Omitting the credential switches
 the hosted pilot back to temporary storage. Verify the Dropbox label and
 draft recovery in a second session after deploying.
+
+## Echocardiography codebook
+
+The 77 study columns include 70 manual fields, six computed fields and one
+reserved index. Join ASC after evaluation using the validated patient linkage.
+Calculate masa_vi_index as vi_masa_estimada in grams divided by positive ASC in
+square meters. Age, sex, BMI, HAS, DM and acquisition duration are external.
+The interpretation timer remains in minutes.
+
+A hidden measurement is blank. An explicitly unavailable measurement is 999.
+Calculations exclude 999 and propagate missing inputs. Convert millimeters to
+centimeters before computing mass and Teicholz volumes. VCI collapse is 100
+times the difference between expiration and inspiration divided by expiration.
+Both thresholds use strictly greater than 50 percent before rounding.
+Visibility code 2 hides the associated branch. Global visual FEVI uses code 3
+if one required view is absent and 4 if both are absent. Grade 3 image quality
+alone does not imply invisibility. The public Excel download includes calculations.

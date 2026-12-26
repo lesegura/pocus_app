@@ -26,12 +26,12 @@ if (file.exists("private_config.rds")) {
 }
 
 # Create a mobile-friendly control with no preselected clinical response.
-make_field <- function(question, key, saved, prefix) {
+field_control <- function(question, key, saved, prefix) {
   id <- paste0(prefix, key)
   value <- if (is.null(saved[[key]])) "" else saved[[key]]
   if (length(question) == 2) {
     choices <- question[[2]]
-    if (can_skip(key)) choices <- c(choices, "No evaluable" = "NE")
+
     return(radioButtons(id, question[[1]], choices, selected = value, inline = TRUE))
   }
 
@@ -43,6 +43,19 @@ make_field <- function(question, key, saved, prefix) {
           checkboxInput(paste0(id, "_ne"), "No evaluable", value == "NE"),
           conditionalPanel(sprintf("!input.%s_ne", id),
                            numericInput(id, NULL, number_value(value), min = 0, step = "any")))
+}
+
+# Insert the relevant definitions beside the field without exposing formulas.
+make_field <- function(question, key, saved, prefix) {
+  item <- spec[key, ]
+  hint <- if (item$type %in% c("quality", "global")) {
+    tags$details(tags$summary("Criterios de evaluación"), p(item$notes))
+  }
+  field <- div(class = "clinical", field_control(question, key, saved, prefix), hint)
+  required <- parents(key)
+  if (!length(required)) return(field)
+  condition <- paste(sprintf("input.%s%s === '1'", prefix, required), collapse = " && ")
+  conditionalPanel(condition, field)
 }
 
 # Restore a numeric draft without turning empty fields into zeros.
@@ -59,6 +72,13 @@ section{background:white;padding:16px;border-radius:12px;margin:14px 0}
 .radio-inline+.radio-inline{margin-left:0} .radio-inline{margin-right:16px}
 input[type=radio],input[type=checkbox]{transform:scale(1.25)}
 .btn{white-space:normal;margin:4px 0} .progress-bar{background:#086b65}
+.clinical {border-top:1px solid #e0eceb;padding:14px 0}
+.clinical .form-group {margin-bottom:2px}
+.clinical summary {color:#086b65;cursor:pointer;font-size:14px}
+.clinical details p {font-size:14px;line-height:1.55;margin-top:8px}
+section h2 {color:#086b65;line-height:1.35}
+.modal-body {max-height:60vh;overflow:auto}
+.modal-body h4 {color:#086b65;margin-top:20px}
 </style>
 
 ```{r pilot, echo=FALSE}
@@ -156,16 +176,20 @@ output$screen <- renderUI({
     hr(), textInput("request_code", "Solicitar corrección de un estudio enviado"),
     actionButton("request", "Registrar solicitud"))))
   fields <- exam_questions(current$exam)
-  group <- function(title, keys) {
-    tags$section(h2(title), purrr::imap(fields[intersect(keys, names(fields))],
-        make_field, saved = current$saved, prefix = current$prefix))
-  }
+  # Keep views in codebook order and use distinct labels for repeated findings.
+  sections <- unique(spec[names(fields), "section"])
+  panels <- lapply(sections, function(title) {
+    keys <- intersect(spec$key[spec$section == title], names(fields))
+    panel <- tags$section(h2(title), purrr::imap(fields[keys], make_field,
+                                                 saved = current$saved, prefix = current$prefix))
+    # Hide entire follow-up sections when their required windows are absent.
+    required <- parents(keys[1])
+    if (!length(required)) return(panel)
+    rule <- paste(sprintf("input.%s%s === '1'", current$prefix, required), collapse = " && ")
+    conditionalPanel(rule, panel)
+  })
   tagList(status, h3(current$exam$id_archivo),
-          textOutput("timer"),
-          group("Datos del paciente", names(questions)[1:5]),
-          group("Adquisición y calidad", names(questions)[6:9]),
-          group("Mediciones", names(questions)[10:15]),
-          group("Hallazgos", names(questions)[16:17]),
+          textOutput("timer"), panels,
           textOutput("draft_status"),
           actionButton("check", "Revisar respuestas", class = "btn-primary"))
 })
@@ -197,8 +221,8 @@ observe({
 })
 observe({
   current <- req(active())
-  values <- answers()
-  if (!any(nzchar(unlist(values))) && length(current$saved)) return()
+  values <- applicable(answers())
+  if (!any(nzchar(unlist(values)))) return()
   invalidateLater(5000, session)
   draft <- list(exam = current$exam, answers = values, seconds = isolate(elapsed()))
   ok <- tryCatch(storage$write(draft_path(), draft), error = function(e) FALSE)
@@ -208,20 +232,22 @@ observe({
 # Show the complete current form before locking the record.
 observeEvent(input$check, {
   current <- req(active())
-  values <- answers()
+  values <- applicable(answers())
   valid <- purrr::imap_lgl(values, valid_answer)
   if (!all(valid)) {
     key <- names(values)[which(!valid)[1]]
-    showNotification(paste("Revise", questions[[key]][[1]]), type = "error")
+    showNotification(paste("Revise", spec[key, "section"], questions[[key]][[1]]), type = "error")
     return()
   }
   elapsed(elapsed() + min(5, as.numeric(difftime(Sys.time(), last_tick, units = "secs"))))
   review(values)
+  starts <- names(values)[!duplicated(spec[names(values), "section"])]
   rows <- purrr::imap(values, function(value, key) {
     item <- questions[[key]]
     label <- if (value == "NE") "No evaluable" else if (length(item) == 2)
       names(item[[2]])[item[[2]] == value] else value
-    p(strong(item[[1]]), " — ", label)
+    tagList(if (key %in% starts) h4(spec[key, "section"]),
+            p(strong(item[[1]]), " — ", label))
   })
   showModal(modalDialog(title = paste("Revisar", current$exam$id_archivo),
     p(sprintf("Tiempo de interpretación · %.2f min", elapsed() / 60)), rows,

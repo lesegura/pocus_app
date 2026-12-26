@@ -8,11 +8,10 @@ export_row <- function(record) {
             exam$tipo_evaluacion == record$tipo_evaluacion)
   row <- record[base_keys]
   row$evaluacion <- c("POCUS 1", "POCUS 2", "POCUS 3", "Ecocardiograma transtorácico")[exam$tipo_evaluacion]
-  numeric_keys <- c(names(questions), paste0(Filter(can_skip, names(questions)), "_no_evaluable"),
-                    "tiempo_interpretacion_min")
+  numeric_keys <- c(spec$key, "tiempo_interpretacion_min")
   for (field in numeric_keys) {
     value <- record[[field]]
-    row[[field]] <- if (is.null(value)) NA_real_ else as.numeric(value)
+    row[[field]] <- if (!length(value)) NA_real_ else as.numeric(value)
   }
   row$fecha_guardado_utc <- as.POSIXct(record$fecha_guardado, format = "%Y-%m-%dT%H:%M:%S", tz = "UTC")
   as.data.frame(row, stringsAsFactors = FALSE)
@@ -20,23 +19,23 @@ export_row <- function(record) {
 
 # Document the numeric codes and missing data conventions in Spanish.
 export_dictionary <- function() {
-  labels <- vapply(questions, function(item) item[[1]], character(1))
-  coding <- vapply(questions, function(item) {
-    if (length(item) == 1) return("Numérica")
-    paste(paste(item[[2]], names(item[[2]]), sep = " = "), collapse = " | ")
-  }, character(1))
-  coding["tiempo_min"] <- "Minutos de adquisición. En blanco para transtorácico."
   extra <- c(id_archivo = "Identificador SWP", id_paciente = "Paciente (1 a 60)",
              tipo_evaluacion = "1–3 = POCUS | 4 = Ecocardiograma transtorácico",
              evaluacion = "Nombre del estudio", id_evaluador = "Evaluador (1 a 3)",
              nombre_evaluador = "Nombre y apellido declarados", etiqueta_evaluador = "Evaluador seleccionado",
              tipo_acceso = "Modalidad de ingreso", tiempo_interpretacion_min = "Minutos de interpretación",
              fecha_guardado_utc = "Fecha y hora de envío en UTC")
-  flags <- paste0(Filter(can_skip, names(questions)), "_no_evaluable")
-  data.frame(variable = c(names(extra), names(labels), flags),
-             descripcion = c(extra, labels, rep("Indicador de medición o hallazgo no evaluable", length(flags))),
-             codigo = c(rep("", length(extra)), coding, rep("0 = Evaluado | 1 = No evaluable (valor en blanco)", length(flags))),
-             row.names = NULL)
+  # Keep the original wording alongside unique, view-specific analysis names.
+  meta <- data.frame(variable = names(extra), descripcion = unname(extra), codigo = "",
+                     vista = "", origen = "Registro", nombre_original = "", definicion = "", notas = "")
+  clinical <- data.frame(variable = spec$key, descripcion = spec$title,
+                         codigo = spec$coding, vista = spec$section,
+                         origen = ifelse(spec$type == "calc", "Calculada", "Formulario"),
+                         nombre_original = spec$original, definicion = spec$definition, notas = spec$notes)
+  clinical$origen[spec$key == "masa_vi_index"] <- "Después de unir ASC"
+  clinical$notas[spec$key == "masa_vi_index"] <- "En blanco hasta unir ASC. Masa del VI (g) / ASC (m²)."
+  clinical$codigo[spec$type == "visible"] <- "1 = Sí | 2 = No visible / no evaluable"
+  rbind(meta, clinical)
 }
 
 # Only select finalized records. Stop if a listed record cannot be retrieved.
