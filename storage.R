@@ -25,7 +25,7 @@ local_store <- function(root) {
 
 # Limit API calls to generated pilot filenames under the configured folder.
 dropbox_store <- function(config, perform = httr2::req_perform) {
-  folder <- "/HU/CESPEd/Cardio/Tesis/pocus_data"
+  folder <- if (isTRUE(config$app_folder)) "" else "/HU/CESPEd/Cardio/Tesis/pocus_data"
   path <- function(key) {
     stopifnot(grepl("^[a-zA-Z0-9_]+[.]json$", key))
     paste0(folder, "/", key)
