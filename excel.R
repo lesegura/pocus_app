@@ -7,6 +7,10 @@ export_row <- function(record) {
   stopifnot(!is.null(exam), exam$id_paciente == record$id_paciente,
             exam$tipo_evaluacion == record$tipo_evaluacion)
   row <- record[base_keys]
+  # Never guess where a legacy full name should be split.
+  for (field in c("nombres_evaluador", "apellidos_evaluador")) {
+    row[[field]] <- if (length(record[[field]])) record[[field]] else NA_character_
+  }
   row$evaluacion <- c("POCUS 1", "POCUS 2", "POCUS 3", "Ecocardiograma transtorácico")[exam$tipo_evaluacion]
   numeric_keys <- c(spec$key, "tiempo_interpretacion_min")
   for (field in numeric_keys) {
@@ -22,7 +26,8 @@ export_dictionary <- function() {
   extra <- c(id_archivo = "Identificador SWP", id_paciente = "Paciente (1 a 60)",
              tipo_evaluacion = "1–3 = POCUS | 4 = Ecocardiograma transtorácico",
              evaluacion = "Nombre del estudio", id_evaluador = "Evaluador (1 a 3)",
-             nombre_evaluador = "Nombre y apellido declarados", etiqueta_evaluador = "Evaluador seleccionado",
+             nombres_evaluador = "Nombre(s)", apellidos_evaluador = "Apellido(s)",
+             nombre_evaluador = "Nombre completo", etiqueta_evaluador = "Evaluador asignado por cuenta",
              tipo_acceso = "Modalidad de ingreso", tiempo_interpretacion_min = "Minutos de interpretación",
              fecha_guardado_utc = "Fecha y hora de envío en UTC")
   # Keep the original wording alongside unique, view-specific analysis names.

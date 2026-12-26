@@ -117,6 +117,7 @@ uiOutput("account_bar")
 uiOutput("screen")
 account <- reactiveVal(NULL)
 reader_name <- reactiveVal(NULL)
+reader_parts <- reactiveVal(NULL)
 owner <- reactiveVal(NULL)
 is_admin <- reactive(identical(account(), "administrador"))
 require_admin <- function() req(isTRUE(is_admin()))
@@ -152,6 +153,7 @@ observeEvent(input$logout, {
   account(NULL)
   owner(NULL)
   reader_name(NULL)
+  reader_parts(NULL)
   active(NULL)
   review(NULL)
   session$reload()
@@ -260,6 +262,9 @@ list_completed <- function(id) {
 # Use fresh input identifiers whenever an examination opens.
 start_exam <- function(exam, answers = list(), seconds = 0) {
   exam$tipo_acceso <- "evaluador"
+  # Preserve compound names exactly as supplied, independently of the account ID.
+  exam$nombres_evaluador <- reader_parts()$first
+  exam$apellidos_evaluador <- reader_parts()$last
   exam$nombre_evaluador <- reader_name()
   exam$etiqueta_evaluador <- paste("Evaluador", owner())
   active(list(exam = exam, saved = answers, seconds = seconds,
@@ -274,6 +279,7 @@ observeEvent(input$enter, {
     showNotification("Ingresa tu nombre y apellido.", type = "error")
     return()
   }
+  reader_parts(list(first = first, last = last))
   reader_name(paste(first, last))
   existing <- list_completed(id)
   key <- paste0(id, "_draft_account.json")
@@ -304,8 +310,8 @@ output$screen <- renderUI({
   if (is_admin()) return(admin_ui())
   if (is.null(owner())) return(tags$section(
     h2("Datos del evaluador"),
-    textInput("first_name", "Nombre"),
-    textInput("last_name", "Apellido"),
+    textInput("first_name", "Nombre(s)"),
+    textInput("last_name", "Apellido(s)"),
     actionButton("enter", "Continuar", class = "btn-primary")))
   count <- length(completed())
   status <- tagList(p(reader_name()), strong(paste("Evaluador", owner(), "·", count, "de 80 enviados")),

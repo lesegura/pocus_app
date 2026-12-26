@@ -173,6 +173,7 @@ pocus$tipo_evaluacion <- 1
 pocus$vd_diast <- 999
 pocus$apical_region <- NULL
 pocus$nombre_evaluador <- "María Prueba"
+pocus$nombres_evaluador <- pocus$apellidos_evaluador <- NULL
 stopifnot(store$write("1_SWP001.json", pocus), store$write("1_draft_test.json", pocus))
 workbook <- tempfile(fileext = ".xlsx")
 export_workbook(store, workbook)
@@ -181,6 +182,9 @@ dictionary <- readxl::read_excel(workbook, sheet = "Diccionario")
 stopifnot(nrow(table_data) == 2, identical(table_data$id_archivo, c("SWP001", "SWP004")),
           table_data$vd_diast[1] == 999, table_data$fevi_teicholz[2] == 0,
           table_data$nombre_evaluador[1] == "María Prueba",
+          is.na(table_data$nombres_evaluador[1]), table_data$nombres_evaluador[2] == "Ana",
+          table_data$apellidos_evaluador[2] == "Prueba", table_data$id_evaluador[2] == 1,
+          table_data$etiqueta_evaluador[2] == "Evaluador 1",
           !anyNA(table_data$fecha_guardado_utc),
           setequal(names(table_data), dictionary$variable))
 message("Excel round-trip passed.")
