@@ -15,23 +15,25 @@ Sequential identifiers can reveal modality. Videos remain outside this app.
 
 ## Storage and export
 
-The public shinyapps.io pilot currently uses temporary server storage. Restarts,
-redeployments and different server instances can lose or split data. Download
-the workbook before exiting. The public download includes submitted evaluations
-and a Spanish codebook. Blank measurements with a corresponding flag of 1
-mean No evaluable. With no submissions the workbook contains headers and the codebook.
+The hosted pilot saves drafts, submissions and correction requests in the
+dedicated Dropbox application folder POCUS_pilot. The public Excel download
+includes submitted records and a Spanish codebook. A blank value with a
+corresponding flag of 1 means No evaluable. Use synthetic data only.
 
-On the project Windows computer Run Document uses ../pocus_data beside the Git
-repository in the locally synchronized Dropbox folder. These records are separate
-from the hosted demo. The Dropbox API adapter requires an authorized account
-and private offline configuration. It has been tested with simulated responses.
-Do not put secrets in this repository. Never point the public app at clinical
-records. Establish individual authentication, restrict exports and retire the
-guest pilot before clinical use.
+Local Run Document sessions use ../pocus_data beside the Git project. Local
+data and the hosted application folder are separate. Never put clinical data
+or credentials in the repository. Restrict exports and require individual
+authentication before clinical use.
 
-## Development
+## Development and deployment
 
-Open pocus_app.Rproj and run pocus_app.Rmd. Packages include shiny, rmarkdown,
-knitr, digest, purrr, jsonlite, httr2 and writexl. Tests additionally use readxl.
-Run Rscript test_pilot.R with Pandoc on PATH. The tests use temporary storage.
-Deploy only pocus_app.Rmd, pilot.R, excel.R and storage.R for the temporary pilot.
+Run Rscript test_pilot.R with Pandoc available. Tests use temporary files.
+Use a private temporary staging directory outside Dropbox and Git. Copy
+pocus_app.Rmd, pilot.R, storage.R and excel.R there. Copy private_config.rds
+from the local Windows application data directory under PocusPilot into
+the staging root as a server-only file. Never place it under www. Protect
+access to server bundles because they contain the offline authorization.
+Deploy these five files with rsconnect to pocus-app-demo, app ID 18671368,
+with pocus_app.Rmd as primary document. Omitting the credential switches
+the hosted pilot back to temporary storage. Verify the Dropbox label and
+draft recovery in a second session after deploying.
