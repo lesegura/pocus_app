@@ -1,42 +1,35 @@
 # Evaluación ecocardiográfica
 
-[Open the public pilot](https://luisepisegura.shinyapps.io/pocus-app-demo/).
-Use fictional names and synthetic clinical values only. Anyone can download
-submitted records including names. No authentication is provided. Use one device
-per evaluator. The same name and evaluator selection may restore a draft.
+[Open the pilot](https://luisepisegura.shinyapps.io/pocus-app-demo/).
 
-## Study workflow
+## Access
 
-Enter SWP001–080 for Evaluador 1, SWP081–160 for Evaluador 2 or SWP161–240
-for Evaluador 3. Each group of four maps to one patient. Assessments 1–3 are
-POCUS. The fourth is transthoracic, without acquisition time. The interpretation
-timer reports connected form time in minutes, excluding the review screen.
-Sequential identifiers can reveal modality. Videos remain outside this app.
+Four individual accounts use bcrypt verification. Guest login is disabled.
+Evaluador 1 covers SWP001–080, Evaluador 2 SWP081–160 and Evaluador 3 SWP161–240.
+The server binds accounts to assignments. Each reader provides a name for
+attribution, resumes one account-specific draft and can request a correction.
+After submission, only the administrator can view records or export the workbook.
+Use one device per reader and sign out when finished.
 
-## Storage and export
+The administrator sees all 240 slots, status counts, patient completion,
+correction requests, filters and individual submitted records. Status refreshes
+every ten seconds while the panel is open. Historical guest drafts stay separate.
+The hosted app uses the POCUS_pilot Dropbox application folder. Local sessions
+use ../pocus_data. Keep credentials, clinical material and exports out of Git.
+Use synthetic records until the clinical deployment has been reviewed.
 
-The hosted pilot saves drafts, submissions and correction requests in the
-dedicated Dropbox application folder POCUS_pilot. The public Excel download
-includes submitted records and a Spanish codebook. A blank value with a
-corresponding flag of 1 means No evaluable. Use synthetic data only.
+## Deployment
 
-Local Run Document sessions use ../pocus_data beside the Git project. Local
-data and the hosted application folder are separate. Never put clinical data
-or credentials in the repository. Restrict exports and require individual
-authentication before clinical use.
-
-## Development and deployment
-
-Run Rscript test_pilot.R with Pandoc available. Tests use temporary files.
-Use a private temporary staging directory outside Dropbox and Git. Copy
-pocus_app.Rmd, pilot.R, storage.R, excel.R and codebook.tsv there. Copy private_config.rds
-from the local Windows application data directory under PocusPilot into
-the staging root as a server-only file. Never place it under www. Protect
-access to server bundles because they contain the offline authorization.
-Deploy these six files with rsconnect to pocus-app-demo, app ID 18671368,
-with pocus_app.Rmd as primary document. Omitting the credential switches
-the hosted pilot back to temporary storage. Verify the Dropbox label and
-draft recovery in a second session after deploying.
+Run Rscript test_pilot.R with Pandoc available. Install bcrypt alongside the
+existing dependencies. For deployment stage only pocus_app.Rmd, pilot.R,
+admin.R, storage.R, excel.R, codebook.tsv and the two private server files
+accounts.rds and private_config.rds in a private temporary directory. The
+server files live under PocusPilot in local Windows application data.
+Never bundle the individual password handoff files. Never place server files
+under www. Protect administrative access to deployment bundles.
+Deploy to pocus-app-demo (18671368) with pocus_app.Rmd as primary document.
+The app fails closed without the account verifiers. To rotate a credential,
+replace its bcrypt verifier offline, redeploy and recheck all roles.
 
 ## Echocardiography codebook
 
@@ -53,4 +46,4 @@ times the difference between expiration and inspiration divided by expiration.
 Both thresholds use strictly greater than 50 percent before rounding.
 Visibility code 2 hides the associated branch. Global visual FEVI uses code 3
 if one required view is absent and 4 if both are absent. Grade 3 image quality
-alone does not imply invisibility. The public Excel download includes calculations.
+alone does not imply invisibility. The administrator's Excel download includes calculations.

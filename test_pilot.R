@@ -72,6 +72,10 @@ script <- tempfile(fileext = ".R")
 knitr::purl("pocus_app.Rmd", output = script, quiet = TRUE)
 lines <- readLines(script, encoding = "UTF-8")
 sandbox <- tempfile()
+# Isolate tests from all live accounts and data.
+test_accounts <- setNames(vapply(1:4, function(i) bcrypt::hashpw(paste0("test", i), bcrypt::gensalt(4)),
+                                character(1)), c(paste0("evaluador", 1:3), "administrador"))
+lines[startsWith(lines, "accounts <-")] <- "accounts <- test_accounts"
 lines[startsWith(lines, "if (file.exists")] <- "if (FALSE) {"
 lines[startsWith(lines, "  if (Sys.getenv")] <- "  if (FALSE) {"
 lines[startsWith(lines, "root <-")] <- "root <- sandbox"
@@ -79,13 +83,18 @@ server <- function(input, output, session) {
   eval(parse(text = lines), envir = environment())
 }
 testServer(server, {
-  session$setInputs(first_name = "Ana", last_name = "Prueba", reader = "1", enter = 1)
+  session$setInputs(username = "evaluador1", password = "test1", login = 1)
+  stopifnot(!is_admin(), inherits(try(require_admin(), silent = TRUE), "try-error"))
+  session$setInputs(first_name = "Ana", last_name = "Prueba", reader = "3", enter = 1)
+  stopifnot(owner() == 1)
   session$setInputs(code = "SWP004", open = 1)
   stopifnot(!is.null(output$screen), active()$exam$id_archivo == "SWP004")
   session$setInputs(q0_vi_ddiast = 55, q0_vpel_visible = "1")
 })
 testServer(server, {
-  session$setInputs(first_name = "Ana", last_name = "Prueba", reader = "1", enter = 1)
+  session$setInputs(username = "evaluador1", password = "test1", login = 1)
+  stopifnot(!is_admin(), inherits(try(require_admin(), silent = TRUE), "try-error"))
+  session$setInputs(first_name = "Ana", last_name = "Prueba", reader = "3", enter = 1)
   stopifnot(active()$saved$vi_ddiast == "55")
   values <- lapply(exam_questions(active()$exam), function(x) "1")
   names(values) <- paste0("q0_", names(values))
@@ -96,11 +105,29 @@ testServer(server, {
   stopifnot(is.null(active()), length(completed()) == 1)
 })
 testServer(server, {
-  session$setInputs(first_name = "Ana", last_name = "Prueba", reader = "1", enter = 1)
+  session$setInputs(username = "evaluador1", password = "test1", login = 1)
+  stopifnot(!is_admin(), inherits(try(require_admin(), silent = TRUE), "try-error"))
+  session$setInputs(first_name = "Ana", last_name = "Prueba", reader = "3", enter = 1)
   session$setInputs(code = "SWP004", open = 1)
   stopifnot(is.null(active()), identical(completed(), "SWP004"))
   session$setInputs(request_code = "SWP004", request = 1)
   stopifnot(path_for("correction_SWP004") %in% storage$files())
+})
+# Check rejection, role separation and real-time status for the administrator.
+testServer(server, {
+  session$setInputs(username = "administrador", password = "invalid", login = 1)
+  stopifnot(is.null(account()), is.null(owner()), !is_admin())
+})
+testServer(server, {
+  session$setInputs(username = "administrador", password = "test4", login = 1)
+  session$setInputs(filter_owner = "0", filter_state = "Todos", filter_code = "")
+  stopifnot(is_admin(), is.null(owner()), nrow(status_data()) == 240,
+            sum(status_data()$correction) == 1, sum(status_data()$state == "Enviada") == 1)
+  session$setInputs(selected_study = "SWP004")
+  stopifnot(!is.null(output$record_panel_body), !is.null(output$study_list), !is.null(output$summary_panel))
+  storage$write("2_draft_account.json", list(exam = identify_exam("SWP081", 2)))
+  session$elapse(10100)
+  stopifnot(status_data()$state[81] == "Borrador")
 })
 # Ensure a duplicate never changes the initial submitted record.
 source("storage.R")

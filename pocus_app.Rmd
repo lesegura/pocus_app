@@ -9,7 +9,13 @@ runtime: shiny
 library(shiny)
 source("pilot.R", local = TRUE, encoding = "UTF-8")
 
-# Keep the temporary public demo isolated from any future clinical records.
+# Load account verifiers from the private server bundle or local application data.
+source("admin.R", local = TRUE, encoding = "UTF-8")
+account_path <- if (file.exists("accounts.rds")) "accounts.rds" else
+  file.path(Sys.getenv("LOCALAPPDATA"), "PocusPilot", "accounts.rds")
+accounts <- readRDS(account_path)
+stopifnot(identical(names(accounts), c(paste0("evaluador", 1:3), "administrador")))
+
 source("excel.R", local = TRUE, encoding = "UTF-8")
 source("storage.R", local = TRUE, encoding = "UTF-8")
 root <- file.path("..", "pocus_data")
@@ -19,8 +25,7 @@ if (file.exists("private_config.rds")) {
   storage <- dropbox_store(readRDS("private_config.rds"))
 } else {
   if (Sys.getenv("USERPROFILE") == "") {
-    root <- file.path(tools::R_user_dir("cesped_pocus", "data"), "public_demo")
-    storage_label <- "Almacenamiento temporal. Descargue sus datos antes de salir."
+    stop("Falta la configuración de almacenamiento del servidor.")
   }
   storage <- local_store(root)
 }
@@ -85,27 +90,154 @@ input[type=radio],input[type=checkbox]{transform:scale(1.25)}
 section h2 {color:#086b65;line-height:1.35}
 .modal-body {max-height:60vh;overflow:auto}
 .modal-body h4 {color:#086b65;margin-top:20px}
+.actions,.track,.measure {display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.actions{margin:6px 0 12px}
+.actions .btn{font-size:15px}
+.metrics,.filters {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:14px}
+.filters .form-group{margin:0}
+.metrics div{background:#eff6f5;border-radius:10px;padding:12px;font-size:14px}
+.metrics strong{display:block;font-size:26px;color:#086b65}
+.track {margin:12px 0;font-size:14px}
+.track progress{flex:1;min-width:50px;accent-color:#086b65}
+.stamp{font-size:13px;color:#426275}
+.scroll_table{overflow:auto;max-height:55vh}
+.scroll_table table{width:100%;font-size:14px}
+.scroll_table td,.scroll_table th{padding:10px;border-bottom:1px solid #e3edee;white-space:nowrap}
+.scroll_table th{position:sticky;top:0;color:#fff;background:#14505b}
+.study_link{background:#e2f5f1;color:#086b65;border:0;border-radius:6px;font-weight:bold;padding:10px}
+#record_panel summary{cursor:pointer;color:#086b65;padding:14px 0;font-weight:600}
+.measure{border-bottom:1px solid #e3edee;font-size:14px;padding:8px 0}
+.measure strong{overflow-wrap:anywhere}
+@media(min-width:850px){.main-container:has(#record_panel){max-width:990px!important}.filters{grid-template-columns:repeat(3,1fr)}.metrics{grid-template-columns:repeat(4,1fr)}}
 </style>
 
 ```{r pilot, echo=FALSE}
-# Route each screen through a session-specific controller.
-div(class = "alert alert-warning",
-    strong("Piloto público · Use solo nombres y datos ficticios."),
-    p("Cualquier visitante puede descargar todas las evaluaciones enviadas, incluidos los nombres."),
-    storage_label)
-downloadButton("download_excel", "Descargar Excel", class = "btn-primary")
-# Export only the final pilot records, never pending drafts or correction requests.
-output$download_excel <- downloadHandler(
-  filename = function() paste0("pocus_piloto_", Sys.Date(), ".xlsx"),
-  contentType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-  content = function(file) export_workbook(storage, file)
-)
+# Identity and permissions are private to each Shiny session.
+uiOutput("account_bar")
 uiOutput("screen")
-# Store only synthetic drafts and submissions in the temporary pilot workspace.
+account <- reactiveVal(NULL)
 reader_name <- reactiveVal(NULL)
 owner <- reactiveVal(NULL)
-# Keep drafts separate by the name and evaluator chosen at entry.
-draft_path <- function() path_for(paste0("draft_", digest::digest(tolower(reader_name()))))
+is_admin <- reactive(identical(account(), "administrador"))
+require_admin <- function() req(isTRUE(is_admin()))
+failed_until <- 0
+attempts <- 0L
+
+# Authenticate only known accounts. Check a dummy hash for unknown usernames.
+observeEvent(input$login, {
+  req(is.null(account()))
+  now <- as.numeric(Sys.time())
+  if (now < failed_until) {
+    showNotification("Espera unos segundos antes de volver a intentarlo.", type = "warning")
+    return()
+  }
+  user <- tolower(trimws(input$username))
+  password <- input$password
+  req(is.character(user), length(user) == 1, is.character(password), length(password) == 1)
+  pos <- match(user, names(accounts))
+  hash <- accounts[[if (is.na(pos)) 1L else pos]]
+  ok <- nchar(password, type = "bytes") <= 72 && bcrypt::checkpw(password, hash)
+  updateTextInput(session, "password", value = "")
+  if (!ok || is.na(pos)) {
+    attempts <<- attempts + 1L
+    failed_until <<- now + min(30, 2^(attempts - 1))
+    showNotification("Usuario o contraseña incorrectos.", type = "error")
+    return()
+  }
+  account(user)
+})
+
+# Drop authorization immediately, then start a clean browser session.
+observeEvent(input$logout, {
+  account(NULL)
+  owner(NULL)
+  reader_name(NULL)
+  active(NULL)
+  review(NULL)
+  session$reload()
+})
+output$account_bar <- renderUI({
+  req(account())
+  div(class = "actions", strong(if (is_admin()) "Administrador" else
+    paste("Evaluador", match(account(), paste0("evaluador", 1:3)))),
+    actionButton("logout", "Cerrar sesión"))
+})
+
+# Recheck the role inside the download handler for every file request.
+output$download_excel <- downloadHandler(
+  filename = function() {
+    require_admin()
+    paste0("pocus_", Sys.Date(), ".xlsx")
+  },
+  contentType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  content = function(file) {
+    require_admin()
+    export_workbook(storage, file)
+  }
+)
+
+# Refresh only authenticated admin sessions. Preserve the last result during outages.
+snapshot <- reactiveVal(list(data = NULL))
+sync_error <- reactiveVal(FALSE)
+observe({
+  require_admin()
+  input$refresh
+  invalidateLater(10000, session)
+  data <- tryCatch(status_table(storage), error = function(e) NULL)
+  sync_error(is.null(data))
+  if (!is.null(data)) snapshot(list(data = data, stamp = format(Sys.time(), "%H:%M:%S", tz = "UTC")))
+})
+output$summary_panel <- renderUI({
+  require_admin()
+  tagList(if (sync_error()) p(class = "alert alert-warning",
+          "No se pudo actualizar. Se conserva la última lectura disponible."), summary_panel(snapshot()))
+})
+
+# Rebuild the table only when the underlying status or filters change.
+status_data <- reactiveVal(NULL)
+observe({
+  require_admin()
+  status_data(snapshot()$data)
+})
+output$study_list <- renderUI({
+  require_admin()
+  data <- req(status_data())
+  req(input$filter_owner, input$filter_state)
+  if (input$filter_owner != "0") data <- data[data$evaluator == input$filter_owner, ]
+  if (input$filter_state == "Corrección solicitada") {
+    data <- data[data$correction, ]
+  } else if (input$filter_state != "Todos") {
+    data <- data[data$state == input$filter_state, ]
+  }
+  if (isTruthy(input$filter_code)) {
+    data <- data[grepl(toupper(trimws(input$filter_code)), data$code, fixed = TRUE), ]
+  }
+  if (!nrow(data)) return(p("No hay estudios que coincidan con los filtros."))
+  tagList(p(paste(nrow(data), "estudios · Selecciona un código enviado para ver sus datos.")),
+    div(class = "scroll_table", tags$table(
+      tags$thead(tags$tr(lapply(c("Estudio", "Evaluador", "Paciente", "Tipo", "Estado"), tags$th))),
+      tags$tbody(lapply(seq_len(nrow(data)), function(i) {
+        row <- data[i, ]
+        label <- if (row$state == "Enviada") tags$button(type = "button", class = "study_link",
+          onclick = "Shiny.setInputValue('selected_study', this.textContent, {priority:'event'});document.getElementById('record_panel').scrollIntoView();",
+          row$code) else row$code
+        tags$tr(tags$td(label), tags$td(row$evaluator), tags$td(row$patient), tags$td(row$study),
+                tags$td(row$state, if (row$legacy_draft) tags$small(" · Piloto anterior"), if (row$correction) tags$small(" · Corrección solicitada")))
+      })))))
+})
+output$record_panel_body <- renderUI({
+  require_admin()
+  if (!isTruthy(input$selected_study)) return(p("Selecciona una evaluación enviada."))
+  data <- req(status_data())
+  pos <- match(input$selected_study, data$code)
+  req(length(pos) == 1, !is.na(pos), data$state[pos] == "Enviada")
+  record <- safe_storage(storage$read(data$key[pos]))
+  req(identical(record$id_archivo, data$code[pos]))
+  record_view(record)
+})
+
+# Assign each authenticated reader a single persistent draft.
+draft_path <- function() path_for("draft_account")
 active <- reactiveVal(NULL)
 revision <- reactiveVal(0)
 review <- reactiveVal(NULL)
@@ -127,24 +259,24 @@ list_completed <- function(id) {
 
 # Use fresh input identifiers whenever an examination opens.
 start_exam <- function(exam, answers = list(), seconds = 0) {
-  exam$tipo_acceso <- "invitado"
+  exam$tipo_acceso <- "evaluador"
   exam$nombre_evaluador <- reader_name()
   exam$etiqueta_evaluador <- paste("Evaluador", owner())
   active(list(exam = exam, saved = answers, seconds = seconds,
               prefix = paste0("q", revision(), "_")))
 }
 observeEvent(input$enter, {
-  req(is.null(owner()))
+  req(is.null(owner()), account() %in% paste0("evaluador", 1:3))
+  id <- match(account(), paste0("evaluador", 1:3))
   first <- trimws(input$first_name)
   last <- trimws(input$last_name)
-  if (!isTRUE(nzchar(first)) || !isTRUE(nzchar(last)) || !isTRUE(input$reader %in% as.character(1:3))) {
-    showNotification("Ingrese nombre, apellido y evaluador.", type = "error")
+  if (!isTRUE(nzchar(first)) || !isTRUE(nzchar(last))) {
+    showNotification("Ingresa tu nombre y apellido.", type = "error")
     return()
   }
   reader_name(paste(first, last))
-  id <- as.integer(input$reader)
   existing <- list_completed(id)
-  key <- paste0(id, "_draft_", digest::digest(tolower(reader_name())), ".json")
+  key <- paste0(id, "_draft_account.json")
   record <- if (key %in% safe_storage(storage$files())) safe_storage(storage$read(key)) else NULL
   completed(existing)
   owner(id)
@@ -164,13 +296,17 @@ observeEvent(input$open, {
 
 # Group the questions for narrow screens.
 output$screen <- renderUI({
+  if (is.null(account())) return(tags$section(
+    h2("Iniciar sesión"),
+    textInput("username", "Usuario"),
+    passwordInput("password", "Contraseña"),
+    actionButton("login", "Iniciar sesión", class = "btn-primary")))
+  if (is_admin()) return(admin_ui())
   if (is.null(owner())) return(tags$section(
-    h2("Acceso de invitado"),
-    p("Piloto sin contraseña. Para retomar su borrador, ingrese el mismo nombre, apellido y evaluador."),
+    h2("Datos del evaluador"),
     textInput("first_name", "Nombre"),
     textInput("last_name", "Apellido"),
-    radioButtons("reader", "Evaluador", setNames(1:3, paste("Evaluador", 1:3)),
-                 selected = character(0)), actionButton("enter", "Entrar como invitado", class = "btn-primary")))
+    actionButton("enter", "Continuar", class = "btn-primary")))
   count <- length(completed())
   status <- tagList(p(reader_name()), strong(paste("Evaluador", owner(), "·", count, "de 80 enviados")),
                     tags$progress(value = count, max = 80, style = "width:100%"))
