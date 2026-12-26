@@ -174,7 +174,7 @@ pocus$vd_diast <- 999
 pocus$apical_region <- NULL
 pocus$nombre_evaluador <- "María Prueba"
 pocus$nombres_evaluador <- pocus$apellidos_evaluador <- NULL
-stopifnot(store$write("1_SWP001.json", pocus), store$write("1_draft_test.json", pocus))
+stopifnot(store$write("1_SWP001.json", pocus), store$write("1_draft_test.json", list(exam = pocus)))
 workbook <- tempfile(fileext = ".xlsx")
 export_workbook(store, workbook)
 table_data <- readxl::read_excel(workbook)
@@ -191,3 +191,46 @@ message("Excel round-trip passed.")
 export_workbook(local_store(tempfile()), workbook)
 stopifnot(nrow(readxl::read_excel(workbook)) == 0)
 message("Empty workbook passed.")
+
+# Use isolated storage for every reset test, including backup and permission failures.
+testServer(server, {
+  session$setInputs(username = "evaluador1", password = "test1", login = 1)
+  session$setInputs(selected_study = "SWP004", reset_study = 1, reset_all = 1)
+  session$setInputs(confirm_id = "RESTABLECER TODO", confirm_reset = 1)
+  stopifnot(is.null(pending_reset()), "1_SWP004.json" %in% storage$files())
+})
+testServer(server, {
+  session$setInputs(username = "administrador", password = "test4", login = 1)
+  session$setInputs(selected_study = "SWP004", reset_study = 1)
+  session$setInputs(confirm_id = "SWP005", confirm_reset = 1)
+  stopifnot("1_SWP004.json" %in% storage$files())
+  session$setInputs(confirm_id = "SWP004", confirm_reset = 2)
+  stopifnot(nrow(status_data()) == 240, status_data()$state[4] == "Pendiente", !status_data()$correction[4],
+            status_data()$state[1] == "Enviada", status_data()$state[81] == "Borrador")
+  backups <- grep("[.]xlsx$", storage$files(), value = TRUE)
+  stopifnot(length(backups) == 1, nrow(readxl::read_excel(file.path(sandbox, backups))) == 2)
+})
+# The original account can now re-open the same ID from a blank form.
+testServer(server, {
+  session$setInputs(username = "evaluador1", password = "test1", login = 1)
+  session$setInputs(first_name = "Ana", last_name = "Prueba", enter = 1)
+  session$setInputs(code = "SWP004", open = 1)
+  stopifnot(active()$exam$id_archivo == "SWP004", !length(active()$saved), active()$seconds == 0)
+})
+# A failed verification cannot trigger any deletion.
+failed <- store
+failed$backup <- function(key, bytes) FALSE
+original <- store$files()
+stopifnot(inherits(try(reset_records(failed, list(global = TRUE, code = "RESTABLECER TODO")),
+                       silent = TRUE), "try-error"), identical(store$files(), original))
+testServer(server, {
+  session$setInputs(username = "administrador", password = "test4", login = 1)
+  session$setInputs(reset_all = 1)
+  session$setInputs(cancel_reset = 1)
+  stopifnot(is.null(pending_reset()), identical(storage$files(), original))
+  session$setInputs(reset_all = 2)
+  session$setInputs(confirm_id = "RESTABLECER TODO", confirm_reset = 1)
+  stopifnot(all(status_data()$state == "Pendiente"), !length(active_keys(storage$files())),
+            length(grep("[.]xlsx$", storage$files())) == 2)
+})
+message("Reset, backup, re-evaluation and authorization tests passed.")

@@ -44,7 +44,7 @@ export_dictionary <- function() {
 }
 
 # Only select finalized records. Stop if a listed record cannot be retrieved.
-export_workbook <- function(storage, destination) {
+export_workbook <- function(storage, destination, extra = list()) {
   keys <- sort(grep("^[1-3]_SWP[0-9]{3}[.]json$", storage$files(), value = TRUE))
   # Allow a first-time visitor to inspect the schema before any submission.
   if (!length(keys)) {
@@ -52,7 +52,7 @@ export_workbook <- function(storage, destination) {
     template$etiqueta_evaluador <- template$tipo_acceso <- ""
     template$fecha_guardado <- "2000-01-01T00:00:00Z"
     empty <- export_row(template)[0, ]
-    writexl::write_xlsx(list(Evaluaciones = empty, Diccionario = export_dictionary()), destination)
+    writexl::write_xlsx(c(list(Evaluaciones = empty, Diccionario = export_dictionary()), extra), destination)
     return(invisible(NULL))
   }
   rows <- lapply(keys, function(key) {
@@ -62,5 +62,5 @@ export_workbook <- function(storage, destination) {
   })
   data <- do.call(rbind, rows)
   stopifnot(!anyDuplicated(data$id_archivo))
-  writexl::write_xlsx(list(Evaluaciones = data, Diccionario = export_dictionary()), destination)
+  writexl::write_xlsx(c(list(Evaluaciones = data, Diccionario = export_dictionary()), extra), destination)
 }

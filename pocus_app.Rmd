@@ -179,10 +179,12 @@ output$download_excel <- downloadHandler(
 )
 
 # Refresh only authenticated admin sessions. Preserve the last result during outages.
+refresh_after_reset <- reactiveVal(0L)
 snapshot <- reactiveVal(list(data = NULL))
 sync_error <- reactiveVal(FALSE)
 observe({
   require_admin()
+  refresh_after_reset()
   input$refresh
   invalidateLater(10000, session)
   data <- tryCatch(status_table(storage), error = function(e) NULL)
@@ -215,12 +217,12 @@ output$study_list <- renderUI({
     data <- data[grepl(toupper(trimws(input$filter_code)), data$code, fixed = TRUE), ]
   }
   if (!nrow(data)) return(p("No hay estudios que coincidan con los filtros."))
-  tagList(p(paste(nrow(data), "estudios · Selecciona un código enviado para ver sus datos.")),
+  tagList(p(paste(nrow(data), "estudios · Selecciona un ID para ver los detalles.")),
     div(class = "scroll_table", tags$table(
       tags$thead(tags$tr(lapply(c("Estudio", "Evaluador", "Paciente", "Tipo", "Estado"), tags$th))),
       tags$tbody(lapply(seq_len(nrow(data)), function(i) {
         row <- data[i, ]
-        label <- if (row$state == "Enviada") tags$button(type = "button", class = "study_link",
+        label <- if (row$state != "Pendiente") tags$button(type = "button", class = "study_link",
           onclick = "Shiny.setInputValue('selected_study', this.textContent, {priority:'event'});document.getElementById('record_panel').scrollIntoView();",
           row$code) else row$code
         tags$tr(tags$td(label), tags$td(row$evaluator), tags$td(row$patient), tags$td(row$study),
@@ -229,17 +231,93 @@ output$study_list <- renderUI({
 })
 output$record_panel_body <- renderUI({
   require_admin()
-  if (!isTruthy(input$selected_study)) return(p("Selecciona una evaluación enviada."))
+  if (!isTruthy(input$selected_study)) return(p("Selecciona el ID de una evaluación o un borrador."))
   data <- req(status_data())
   pos <- match(input$selected_study, data$code)
-  req(length(pos) == 1, !is.na(pos), data$state[pos] == "Enviada")
+  req(length(pos) == 1, !is.na(pos))
+  if (data$state[pos] == "Pendiente") return(p(paste(data$code[pos], "· Pendiente")))
+  controls <- div(class = "actions", strong(paste(data$code[pos], "· Evaluador", data$evaluator[pos])),
+                  actionButton("reset_study", "Restablecer evaluación", class = "btn-danger"))
+  if (data$state[pos] == "Borrador") return(tagList(controls, p("Borrador sin enviar.")))
   record <- safe_storage(storage$read(data$key[pos]))
   req(identical(record$id_archivo, data$code[pos]))
-  record_view(record)
+  tagList(controls, record_view(record))
+})
+
+# Require a fresh, scope-specific confirmation in the authenticated session.
+pending_reset <- reactiveVal(NULL)
+ask_reset <- function(target) {
+  require_admin()
+  pending_reset(target)
+  title <- if (target$global) "Restablecer toda la base" else paste("Restablecer", target$code)
+  showModal(modalDialog(title = title,
+    p(if (target$global) "Los 240 estudios volverán a estar pendientes. Se eliminarán todas las evaluaciones, los borradores y las solicitudes de corrección de la base activa." else
+      paste("Se borrarán las respuestas, el borrador y la solicitud de corrección de", target$code,
+            "para que el evaluador asignado pueda volver a leer la imagen.")),
+    p("Primero se guardará y verificará una copia completa en Dropbox. Se conservarán las cuentas y las asignaciones."),
+    textInput("confirm_id", paste("Escribe", target$code, "para confirmar"), value = ""),
+    footer = tagList(actionButton("cancel_reset", "Cancelar"),
+                     actionButton("confirm_reset", title, class = "btn-danger"))))
+}
+observeEvent(input$reset_study, {
+  require_admin()
+  data <- req(status_data())
+  code <- req(input$selected_study)
+  pos <- match(code, data$code)
+  req(length(pos) == 1, !is.na(pos), data$state[pos] != "Pendiente")
+  ask_reset(list(code = code, state = data$state[pos], global = FALSE))
+})
+observeEvent(input$reset_all, {
+  require_admin()
+  if (!length(active_keys(safe_storage(storage$files())))) {
+    showNotification("Todos los estudios están pendientes.")
+    return()
+  }
+  ask_reset(list(code = "RESTABLECER TODO", global = TRUE))
+})
+observeEvent(input$cancel_reset, {
+  pending_reset(NULL)
+  removeModal()
+})
+observeEvent(input$confirm_reset, {
+  require_admin()
+  target <- req(pending_reset())
+  if (!identical(toupper(trimws(input$confirm_id)), target$code)) {
+    showNotification("La confirmación no coincide. No se hizo ningún cambio.", type = "error")
+    return()
+  }
+  pending_reset(NULL)
+  removeModal()
+  result <- withProgress(message = "Verificando el respaldo y restableciendo…", {
+    tryCatch(reset_records(storage, target), error = function(e) NULL)
+  })
+  refresh_after_reset(refresh_after_reset() + 1L)
+  if (is.null(result)) {
+    showNotification("No se pudo completar el restablecimiento. Revisa los estados y el respaldo antes de reintentar.",
+                     type = "error", duration = NULL)
+  } else {
+    showNotification(paste("Restablecimiento completado. Respaldo en Dropbox:", result), duration = 12)
+  }
 })
 
 # Assign each authenticated reader a single persistent draft.
 draft_path <- function() path_for("draft_account")
+# A deleted draft must not be recreated by an open browser after a reset.
+draft_saved <- reactiveVal(FALSE)
+can_continue <- function() {
+  keys <- safe_storage(storage$files())
+  if ("restableciendo.json" %in% keys) return(FALSE)
+  if (isolate(draft_saved()) && !draft_path() %in% keys) {
+    active(NULL)
+    review(NULL)
+    removeModal()
+    revision(isolate(revision()) + 1L)
+    completed(list_completed(owner()))
+    showNotification("El estudio se restableció. Abre el ID para empezar de nuevo.", duration = 10)
+    return(FALSE)
+  }
+  TRUE
+}
 active <- reactiveVal(NULL)
 revision <- reactiveVal(0)
 review <- reactiveVal(NULL)
@@ -261,6 +339,7 @@ list_completed <- function(id) {
 
 # Use fresh input identifiers whenever an examination opens.
 start_exam <- function(exam, answers = list(), seconds = 0) {
+  draft_saved(length(answers) > 0)
   exam$tipo_acceso <- "evaluador"
   # Preserve compound names exactly as supplied, independently of the account ID.
   exam$nombres_evaluador <- reader_parts()$first
@@ -292,6 +371,7 @@ observeEvent(input$enter, {
 })
 observeEvent(input$open, {
   req(owner(), is.null(active()))
+  completed(list_completed(owner()))
   exam <- identify_exam(input$code, owner())
   if (is.null(exam) || exam$id_archivo %in% completed()) {
     showNotification("Identificador fuera de su asignación o ya enviado.", type = "error")
@@ -372,8 +452,10 @@ observe({
   values <- applicable(answers())
   if (!any(nzchar(unlist(values)))) return()
   invalidateLater(5000, session)
+  if (!can_continue()) return()
   draft <- list(exam = current$exam, answers = values, seconds = isolate(elapsed()))
   ok <- tryCatch(storage$write(draft_path(), draft), error = function(e) FALSE)
+  if (ok) draft_saved(TRUE)
   output$draft_status <- renderText(if (ok) "Borrador guardado" else "Error al guardar. Reintentando…")
 })
 
@@ -412,6 +494,7 @@ observeEvent(input$edit, {
 observeEvent(input$submit, {
   current <- req(active())
   values <- req(review())
+  req(can_continue())
   target <- path_for(current$exam$id_archivo)
   record <- c(current$exam, encode_answers(values),
               list(tiempo_interpretacion_min = elapsed() / 60, fecha_guardado = Sys.time()))
@@ -433,12 +516,14 @@ observeEvent(input$submit, {
 observeEvent(input$request, {
   req(owner(), is.null(active()))
   code <- toupper(trimws(input$request_code))
+  completed(list_completed(owner()))
   if (!code %in% completed()) {
     showNotification("Verifique el identificador enviado.", type = "error")
     return()
   }
   request <- list(id_archivo = code, id_evaluador = owner(),
                   nombre_evaluador = reader_name(), fecha = Sys.time())
+  req(!"restableciendo.json" %in% safe_storage(storage$files()))
   req(safe_storage(storage$write(path_for(paste0("correction_", code)), request)))
   showNotification("Solicitud registrada para administración")
 })

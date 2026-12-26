@@ -47,3 +47,16 @@ Both thresholds use strictly greater than 50 percent before rounding.
 Visibility code 2 hides the associated branch. Global visual FEVI uses code 3
 if one required view is absent and 4 if both are absent. Grade 3 image quality
 alone does not imply invisibility. The administrator's Excel download includes calculations.
+
+## Administrator resets
+
+Select a submitted or draft ID to reset that study, or choose Restablecer toda
+la base for all studies. Both actions require explicit typed confirmation.
+A dated base_ecocardio_YYYYMMDD.xlsx file (UTC, numbered on repeat) is written
+and verified in the storage root before removing active records. The Respaldo
+sheet includes serialized data for submissions, drafts and correction requests.
+Backups are sensitive and are excluded from normal exports. Accounts and
+assignments remain unchanged. Ask readers to pause during a reset.
+Dropbox removes files individually with revision checks. If interrupted,
+check status and the verified backup before retrying. A server crash can leave
+restableciendo.json behind. Check for an active reset before clearing that lock.

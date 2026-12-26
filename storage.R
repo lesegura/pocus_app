@@ -10,6 +10,20 @@ local_store <- function(root) {
   path <- function(key) file.path(root, key)
   list(
     files = function() list.files(root),
+    # Version checks protect newer local edits from a stale confirmation.
+    versions = function() {
+      keys <- list.files(root, pattern = "[.]json$")
+      setNames(unname(tools::md5sum(path(keys))), keys)
+    },
+    backup = function(key, bytes) {
+      if (file.exists(path(key))) return(FALSE)
+      writeBin(bytes, path(key))
+      identical(readBin(path(key), "raw", n = length(bytes) + 1L), bytes)
+    },
+    remove_version = function(key, rev) {
+      stopifnot(identical(unname(tools::md5sum(path(key))), rev))
+      stopifnot(unlink(path(key)) == 0)
+    },
     read = function(key) {
       if (!file.exists(path(key))) return(NULL)
       jsonlite::read_json(path(key))
@@ -27,7 +41,7 @@ local_store <- function(root) {
 dropbox_store <- function(config, perform = httr2::req_perform) {
   folder <- if (isTRUE(config$app_folder)) "" else "/HU/CESPEd/Cardio/Tesis/pocus_data"
   path <- function(key) {
-    stopifnot(grepl("^[a-zA-Z0-9_]+[.]json$", key))
+    stopifnot(grepl("^[a-zA-Z0-9_]+[.](json|xlsx)$", key))
     paste0(folder, "/", key)
   }
 
@@ -61,7 +75,7 @@ dropbox_store <- function(config, perform = httr2::req_perform) {
     if (content) {
       request <- httr2::req_headers(request, "Dropbox-API-Arg" = as.character(record_json(args)))
       if (!is.null(body)) {
-        request <- httr2::req_body_raw(request, charToRaw(enc2utf8(record_json(body))),
+        request <- httr2::req_body_raw(request, if (is.raw(body)) body else charToRaw(enc2utf8(record_json(body))),
                                        type = "application/octet-stream")
       }
     } else {
@@ -73,15 +87,20 @@ dropbox_store <- function(config, perform = httr2::req_perform) {
       if (startsWith(reason, allowed)) return(NULL)
     }
     httr2::resp_check_status(response)
+    if (action == "download" && endsWith(args$path, ".xlsx")) return(httr2::resp_body_raw(response))
     httr2::resp_body_json(response, check_type = FALSE, simplifyVector = FALSE)
   }
 
   # Follow pagination without retrieving any submitted evaluation contents.
-  files <- function() {
+  files <- function(versions = FALSE) {
     page <- call_api("list_folder", list(path = folder))
     keys <- character()
     repeat {
-      keys <- c(keys, vapply(page$entries, function(item) item$name, character(1)))
+      entries <- page$entries
+      if (versions) entries <- Filter(function(item) !is.null(item$rev), entries)
+      block <- vapply(entries, function(item) item$name, character(1))
+      if (versions) block <- setNames(vapply(entries, function(item) item$rev, character(1)), block)
+      keys <- c(keys, block)
       if (!isTRUE(page$has_more)) break
       page <- call_api("list_folder/continue", list(cursor = page$cursor))
     }
@@ -90,6 +109,18 @@ dropbox_store <- function(config, perform = httr2::req_perform) {
 
   # Dropbox enforces create-only submission across simultaneous workers.
   list(files = files,
+       versions = function() files(TRUE),
+       # Create a new workbook, then verify every byte before allowing a reset.
+       backup = function(key, bytes) {
+         args <- list(path = path(key), mode = "add", autorename = FALSE,
+                      strict_conflict = TRUE, mute = TRUE)
+         result <- call_api("upload", args, bytes, allowed = "path/conflict")
+         if (is.null(result)) return(FALSE)
+         identical(call_api("download", list(path = path(key))), bytes)
+       },
+       remove_version = function(key, rev) {
+         call_api("delete_v2", list(path = path(key), parent_rev = rev))
+       },
        read = function(key) call_api("download", list(path = path(key)), allowed = "path/not_found"),
        write = function(key, record, replace = TRUE) {
          args <- list(path = path(key), mode = if (replace) "overwrite" else "add",
