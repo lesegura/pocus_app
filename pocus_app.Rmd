@@ -395,7 +395,10 @@ autofill <- function(control, purpose) {
   htmltools::tagQuery(control)$find("input")$addAttrs(autocomplete = purpose)$allTags()
 }
 # Keep the underlying view code unchanged for skip rules and analysis.
-section_title <- function(title) sub("^VPEL · Eje largo$", "Ventana paraesternal eje largo", title)
+section_title <- function(title) {
+  if (title == "VPEL · Eje largo") return("Ventana paraesternal eje largo")
+  sub("^VPEL · ", "", title)
+}
 
 output$screen <- renderUI({
   if (is.null(account())) return(tags$section(
