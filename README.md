@@ -1,5 +1,7 @@
 # Evaluación ecocardiográfica
 
+Este repositorio contiene el código de una aplicación desarrollada en R Shiny para que tres cardiólogos registren de forma estandarizada los hallazgos de 240 ecocardiogramas de 60 pacientes. El objetivo del estudio piloto es evaluar la precisión diagnóstica de la ecocardiografía portátil (POCUS) tomando como referencia el ecocardiograma transtorácico de cada paciente.
+
 [Open the pilot](https://luisepisegura.shinyapps.io/pocus-app-demo/).
 
 ## Access
