@@ -7,17 +7,504 @@ runtime: shiny
 ```{r setup, include=FALSE}
 # Load shared study definitions for each Shiny session.
 library(shiny)
-source("pilot.R", local = TRUE, encoding = "UTF-8")
+```
 
+```{r study_rules, include=FALSE}
+# Map a manually entered file to its assigned evaluator and patient.
+identify_exam <- function(code, evaluator) {
+  code <- toupper(trimws(code))
+  if (!grepl("^SWP[0-9]{3}$", code)) return(NULL)
+  index <- as.integer(substring(code, 4))
+  if (!index %in% seq_len(240) || (index - 1) %/% 80 + 1 != evaluator) return(NULL)
+
+  # Keep linkage fields on the server.
+  list(id_archivo = code, id_paciente = (index - 1) %/% 4 + 1,
+       tipo_evaluacion = (index - 1) %% 4 + 1,
+       id_evaluador = evaluator, nombre_evaluador = paste("Evaluador", evaluator))
+}
+
+# Load the ordered codebook and preserve the source wording in the Excel dictionary.
+spec <- read.delim("codebook.tsv", quote = "", fileEncoding = "UTF-8",
+                   stringsAsFactors = FALSE, check.names = FALSE)
+stopifnot(!anyDuplicated(spec$key))
+rownames(spec) <- spec$key
+
+# Assign explicit codes. Visual estimates are separate from quantitative EF.
+choices <- list(
+  visible = c("Sí" = 1, "No visible / no evaluable" = 2),
+  quality = c("Óptima" = 1, "Aceptable/subóptima" = 2, "Deficiente" = 3),
+  finding = c("Sí" = 1, "No" = 2, "No determinable" = 3, "No evaluable" = 4),
+  visual = c(">50 %" = 1, "≤50 %" = 2, "No evaluable" = 3),
+  global = c(">50 %" = 1, "≤50 %" = 2, "No determinable" = 3, "No evaluable" = 4),
+  long_region = c("Saco anterior" = 1, "Saco posterior" = 2, "Ambos" = 3),
+  region = c("Saco anterior" = 1, "Saco posterior" = 2, "Saco lateral izquierdo" = 3,
+             "Saco lateral derecho" = 4, "Dos o más regiones" = 5)
+)
+
+# Build the manual form only. Computed fields never reach the review modal.
+manual <- spec$key[spec$type != "calc"]
+questions <- setNames(lapply(manual, function(key) {
+  item <- spec[key, ]
+  label <- paste0(item$title, if (item$type == "mm") " (mm)" else "")
+  if (item$type %in% names(choices)) list(label, choices[[item$type]]) else list(label)
+}), manual)
+exam_questions <- function(exam) questions
+can_skip <- function(key) spec[key, "type"] == "mm"
+
+# Use the same dependency rules on screen and when validating submissions.
+parents <- function(key) {
+  # Each section belongs to one window. Global EF relies on two views.
+  if (key == "fevi_visual_global") return(c("vpel_visible", "papilar_visible"))
+  window <- if (startsWith(spec[key, "section"], "VPEL")) "vpel" else
+    if (key == "fevi_visual_papilar") "papilar" else sub("_.*", "", key)
+  parent <- paste0(window, "_visible")
+  if (key == parent) return(character())
+  required <- parent
+
+  # Aortic and mitral valve visibility have independent branches in long axis.
+  if (grepl("^vpel_(va|vm)_", key) && !endsWith(key, "_visible")) {
+    required <- c(required, sub("^(vpel_[a-z]+)_.*", "\\1_visible", key))
+  }
+  if (grepl("_(region|cantidad)$", key)) {
+    required <- c(required, sub("_(region|cantidad)$", "_derrame", key))
+  }
+  required
+}
+applicable <- function(values) {
+  keep <- vapply(names(values), function(key) {
+    all(vapply(parents(key), function(parent) identical(values[[parent]], "1"), logical(1)))
+  }, logical(1))
+  values[keep]
+}
+
+# Validate categorical values against the codebook and keep unavailable separate.
+valid_answer <- function(value, key) {
+  if (length(value) != 1 || is.na(value)) return(FALSE)
+  if (identical(value, "NE")) return(can_skip(key))
+  question <- questions[[key]]
+  if (length(question) == 2) return(value %in% question[[2]])
+  number <- suppressWarnings(as.numeric(value))
+  is.finite(number) && number >= 0 && number != 999
+}
+
+# Calculate only from observed inputs. No intermediate rounding before classification.
+above_half <- function(percent) ifelse(is.finite(percent), ifelse(percent > 50, 1, 2), NA_real_)
+derive <- function(x) {
+  # Convert cardiac dimensions from millimeters to centimeters for volumes and mass.
+  d <- x$vi_ddiast / 10
+  s <- x$vi_dsist / 10
+  septum <- x$septum_vi_diast / 10
+  wall <- x$pp_vi_diast / 10
+  volume <- function(cm) 7 * cm^3 / (2.4 + cm)
+  mass <- 0.8 * 1.04 * ((d + septum + wall)^3 - d^3) + 0.6
+  ratio <- function(a, b) if (isTRUE(b > 0)) a / b else NA_real_
+  fevi <- 100 * ratio(volume(d) - volume(s), volume(d))
+  collapse <- 100 * ratio(x$vci_esp - x$vci_ins, x$vci_esp)
+  # ASC is joined downstream. Leave the index blank in the pilot dataset.
+  list(vi_masa_estimada = mass, masa_vi_index = NA_real_,
+       gpr = ratio(2 * wall, d), fevi_teicholz = fevi,
+       fevi_teicholz_mayor_50 = above_half(fevi),
+       vci_colresp = collapse, vci_colresp_mayor_50 = above_half(collapse))
+}
+
+# Preserve 999 for unavailable measurements only in raw data, never in arithmetic.
+encode_answers <- function(values) {
+  answers <- applicable(values)
+  stopifnot(all(purrr::imap_lgl(answers, valid_answer)))
+  raw <- setNames(lapply(manual, function(key) {
+    value <- answers[[key]]
+    if (is.null(value)) return(NA_real_)
+    if (identical(value, "NE")) return(999)
+    as.numeric(value)
+  }), manual)
+  # Apply the codebook's global visual EF codes when a required view is missing.
+  absent <- sum(c(raw$vpel_visible, raw$papilar_visible) == 2, na.rm = TRUE)
+  if (absent > 0) raw$fevi_visual_global <- if (absent == 2) 4 else 3
+  clean <- purrr::imap(raw, function(value, key) {
+    if (can_skip(key) && isTRUE(value == 999)) NA_real_ else value
+  })
+  c(raw, derive(clean))
+}
+```
+
+```{r record_storage, include=FALSE}
+# Serialize records as UTF-8 JSON, including unavailable measurements as null.
+record_json <- function(record) {
+  jsonlite::toJSON(record, auto_unbox = TRUE, na = "null", digits = NA, POSIXt = "ISO8601")
+}
+
+# Local development uses the synchronized directory, outside the Git project.
+local_store <- function(root) {
+  dir.create(root, recursive = TRUE, showWarnings = FALSE)
+  stopifnot(dir.exists(root))
+  path <- function(key) file.path(root, key)
+  list(
+    files = function() list.files(root),
+    # Version checks protect newer local edits from a stale confirmation.
+    versions = function() {
+      keys <- list.files(root, pattern = "[.]json$")
+      setNames(unname(tools::md5sum(path(keys))), keys)
+    },
+    backup = function(key, bytes) {
+      if (file.exists(path(key))) return(FALSE)
+      writeBin(bytes, path(key))
+      identical(readBin(path(key), "raw", n = length(bytes) + 1L), bytes)
+    },
+    remove_version = function(key, rev) {
+      stopifnot(identical(unname(tools::md5sum(path(key))), rev))
+      stopifnot(unlink(path(key)) == 0)
+    },
+    read = function(key) {
+      if (!file.exists(path(key))) return(NULL)
+      jsonlite::read_json(path(key))
+    },
+    write = function(key, record, replace = TRUE) {
+      if (!replace && file.exists(path(key))) return(FALSE)
+      writeLines(record_json(record), path(key), useBytes = TRUE)
+      TRUE
+    },
+    remove = function(key) unlink(path(key))
+  )
+}
+
+# Limit API calls to generated pilot filenames under the configured folder.
+dropbox_store <- function(config, perform = httr2::req_perform) {
+  folder <- if (isTRUE(config$app_folder)) "" else "/HU/CESPEd/Cardio/Tesis/pocus_data"
+  path <- function(key) {
+    stopifnot(grepl("^[a-zA-Z0-9_]+[.](json|xlsx)$", key))
+    paste0(folder, "/", key)
+  }
+
+  # Exchange a private offline authorization for short-lived bearer tokens.
+  token <- NULL
+  expires <- 0
+  access <- function() {
+    if (as.numeric(Sys.time()) >= expires) {
+      result <- httr2::request("https://api.dropboxapi.com/oauth2/token") |>
+        httr2::req_body_form(grant_type = "refresh_token", client_id = config$key,
+                            refresh_token = config$refresh) |>
+        httr2::req_timeout(12) |>
+        perform() |>
+        httr2::resp_body_json()
+      token <<- result$access_token
+      expires <<- as.numeric(Sys.time()) + result$expires_in - 120
+    }
+    token
+  }
+
+  # Handle only expected conflicts. Never treat an outage as an empty folder.
+  call_api <- function(action, args, body = NULL, allowed = NULL) {
+    content <- action %in% c("download", "upload")
+    host <- if (content) "content" else "api"
+    url <- paste0("https://", host, ".dropboxapi.com/2/files/", action)
+    request <- httr2::request(url) |>
+      httr2::req_method("POST") |>
+      httr2::req_auth_bearer_token(access()) |>
+      httr2::req_timeout(15) |>
+      httr2::req_error(is_error = function(response) FALSE)
+    if (content) {
+      request <- httr2::req_headers(request, "Dropbox-API-Arg" = as.character(record_json(args)))
+      if (!is.null(body)) {
+        request <- httr2::req_body_raw(request, if (is.raw(body)) body else charToRaw(enc2utf8(record_json(body))),
+                                       type = "application/octet-stream")
+      }
+    } else {
+      request <- httr2::req_body_json(request, args, auto_unbox = TRUE)
+    }
+    response <- perform(request)
+    if (httr2::resp_status(response) == 409 && !is.null(allowed)) {
+      reason <- httr2::resp_body_json(response)$error_summary
+      if (startsWith(reason, allowed)) return(NULL)
+    }
+    httr2::resp_check_status(response)
+    if (action == "download" && endsWith(args$path, ".xlsx")) return(httr2::resp_body_raw(response))
+    httr2::resp_body_json(response, check_type = FALSE, simplifyVector = FALSE)
+  }
+
+  # Follow pagination without retrieving any submitted evaluation contents.
+  files <- function(versions = FALSE) {
+    page <- call_api("list_folder", list(path = folder))
+    keys <- character()
+    repeat {
+      entries <- page$entries
+      if (versions) entries <- Filter(function(item) !is.null(item$rev), entries)
+      block <- vapply(entries, function(item) item$name, character(1))
+      if (versions) block <- setNames(vapply(entries, function(item) item$rev, character(1)), block)
+      keys <- c(keys, block)
+      if (!isTRUE(page$has_more)) break
+      page <- call_api("list_folder/continue", list(cursor = page$cursor))
+    }
+    keys
+  }
+
+  # Dropbox enforces create-only submission across simultaneous workers.
+  list(files = files,
+       versions = function() files(TRUE),
+       # Create a new workbook, then verify every byte before allowing a reset.
+       backup = function(key, bytes) {
+         args <- list(path = path(key), mode = "add", autorename = FALSE,
+                      strict_conflict = TRUE, mute = TRUE)
+         result <- call_api("upload", args, bytes, allowed = "path/conflict")
+         if (is.null(result)) return(FALSE)
+         identical(call_api("download", list(path = path(key))), bytes)
+       },
+       remove_version = function(key, rev) {
+         call_api("delete_v2", list(path = path(key), parent_rev = rev))
+       },
+       read = function(key) call_api("download", list(path = path(key)), allowed = "path/not_found"),
+       write = function(key, record, replace = TRUE) {
+         args <- list(path = path(key), mode = if (replace) "overwrite" else "add",
+                      autorename = FALSE, strict_conflict = !replace, mute = TRUE)
+         !is.null(call_api("upload", args, record, allowed = "path/conflict"))
+       },
+       remove = function(key) call_api("delete_v2", list(path = path(key)), allowed = "path_lookup/not_found"))
+}
+```
+
+```{r workbook_export, include=FALSE}
+# Build one typed row per submitted exam with stable columns across modalities.
+export_row <- function(record) {
+  base_keys <- c("id_archivo", "id_paciente", "tipo_evaluacion", "id_evaluador",
+                 "nombre_evaluador", "etiqueta_evaluador", "tipo_acceso")
+  key <- record$id_archivo
+  exam <- identify_exam(key, record$id_evaluador)
+  stopifnot(!is.null(exam), exam$id_paciente == record$id_paciente,
+            exam$tipo_evaluacion == record$tipo_evaluacion)
+  row <- record[base_keys]
+  # Never guess where a legacy full name should be split.
+  for (field in c("nombres_evaluador", "apellidos_evaluador")) {
+    row[[field]] <- if (length(record[[field]])) record[[field]] else NA_character_
+  }
+  row$evaluacion <- c("POCUS 1", "POCUS 2", "POCUS 3", "Ecocardiograma transtorácico")[exam$tipo_evaluacion]
+  numeric_keys <- c(spec$key, "tiempo_interpretacion_min")
+  for (field in numeric_keys) {
+    value <- record[[field]]
+    row[[field]] <- if (!length(value)) NA_real_ else as.numeric(value)
+  }
+  row$fecha_guardado_utc <- as.POSIXct(record$fecha_guardado, format = "%Y-%m-%dT%H:%M:%S", tz = "UTC")
+  as.data.frame(row, stringsAsFactors = FALSE)
+}
+
+# Document the numeric codes and missing data conventions in Spanish.
+export_dictionary <- function() {
+  extra <- c(id_archivo = "Identificador SWP", id_paciente = "Paciente (1 a 60)",
+             tipo_evaluacion = "1–3 = POCUS | 4 = Ecocardiograma transtorácico",
+             evaluacion = "Nombre del estudio", id_evaluador = "Evaluador (1 a 3)",
+             nombres_evaluador = "Nombre(s)", apellidos_evaluador = "Apellido(s)",
+             nombre_evaluador = "Nombre completo", etiqueta_evaluador = "Evaluador asignado por cuenta",
+             tipo_acceso = "Modalidad de ingreso", tiempo_interpretacion_min = "Minutos de interpretación",
+             fecha_guardado_utc = "Fecha y hora de envío en UTC")
+  # Keep the original wording alongside unique, view-specific analysis names.
+  meta <- data.frame(variable = names(extra), descripcion = unname(extra), codigo = "",
+                     vista = "", origen = "Registro", nombre_original = "", definicion = "", notas = "")
+  clinical <- data.frame(variable = spec$key, descripcion = spec$title,
+                         codigo = spec$coding, vista = spec$section,
+                         origen = ifelse(spec$type == "calc", "Calculada", "Formulario"),
+                         nombre_original = spec$original, definicion = spec$definition, notas = gsub(" | ", "\n", spec$notes, fixed = TRUE))
+  clinical$origen[spec$key == "masa_vi_index"] <- "Después de unir ASC"
+  clinical$notas[spec$key == "masa_vi_index"] <- "En blanco hasta unir ASC. Masa del VI (g) / ASC (m²)."
+  clinical$codigo[spec$type == "visible"] <- "1 = Sí | 2 = No visible / no evaluable"
+  rbind(meta, clinical)
+}
+
+# Only select finalized records. Stop if a listed record cannot be retrieved.
+export_workbook <- function(storage, destination, extra = list()) {
+  keys <- sort(grep("^[1-3]_SWP[0-9]{3}[.]json$", storage$files(), value = TRUE))
+  # Allow a first-time visitor to inspect the schema before any submission.
+  if (!length(keys)) {
+    template <- identify_exam("SWP001", 1)
+    template$etiqueta_evaluador <- template$tipo_acceso <- ""
+    template$fecha_guardado <- "2000-01-01T00:00:00Z"
+    empty <- export_row(template)[0, ]
+    writexl::write_xlsx(c(list(Evaluaciones = empty, Diccionario = export_dictionary()), extra), destination)
+    return(invisible(NULL))
+  }
+  rows <- lapply(keys, function(key) {
+    record <- storage$read(key)
+    stopifnot(identical(key, paste0(record$id_evaluador, "_", record$id_archivo, ".json")))
+    export_row(record)
+  })
+  data <- do.call(rbind, rows)
+  stopifnot(!anyDuplicated(data$id_archivo))
+  writexl::write_xlsx(c(list(Evaluaciones = data, Diccionario = export_dictionary()), extra), destination)
+}
+```
+
+```{r administration, include=FALSE}
+# Build a complete status table without downloading the submitted clinical records.
+status_table <- function(storage) {
+  keys <- storage$files()
+  index <- seq_len(240)
+  codes <- sprintf("SWP%03d", index)
+  readers <- ceiling(index / 80)
+  files <- paste0(readers, "_", codes, ".json")
+  requests <- paste0(readers, "_correction_", codes, ".json")
+  drafts <- grep("^[1-3]_draft_[[:alnum:]]+[.]json$", keys, value = TRUE)
+  in_progress <- vapply(drafts, function(key) {
+    record <- storage$read(key)
+    if (is.null(record$exam$id_archivo)) return("")
+    record$exam$id_archivo
+  }, character(1))
+  state <- ifelse(files %in% keys, "Enviada", ifelse(codes %in% in_progress, "Borrador", "Pendiente"))
+  data.frame(code = codes, evaluator = readers, patient = ceiling(index / 4),
+             study = rep(c("POCUS 1", "POCUS 2", "POCUS 3", "Transtorácico"), 60),
+             legacy_draft = codes %in% in_progress[!endsWith(drafts, "_draft_account.json")] & state == "Borrador",
+             state = state, correction = requests %in% keys, key = files)
+}
+
+# The dashboard is mounted exclusively for the administrator.
+admin_ui <- function() {
+  tagList(
+    tags$section(
+      h2("Seguimiento de evaluaciones"),
+      div(class = "actions", actionButton("refresh", "Actualizar"),
+          downloadButton("download_excel", "Descargar Excel", class = "btn-primary")),
+      uiOutput("summary_panel"),
+      actionButton("reset_all", "Restablecer toda la base", class = "btn-danger")
+    ),
+    tags$section(
+      h2("Estudios"),
+      div(class = "filters",
+          selectInput("filter_owner", "Evaluador", c("Todos" = "0", setNames(1:3, paste("Evaluador", 1:3))), selectize = FALSE),
+          selectInput("filter_state", "Estado", c("Todos", "Pendiente", "Borrador", "Enviada", "Corrección solicitada"), selectize = FALSE),
+          textInput("filter_code", "Buscar por ID", placeholder = "SWP001")),
+      uiOutput("study_list")
+    ),
+    tags$section(id = "record_panel", h2("Detalle de la evaluación"), uiOutput("record_panel_body"))
+  )
+}
+
+# Render progress counts from a single snapshot, including correction requests as a subset.
+summary_panel <- function(snapshot) {
+  data <- snapshot$data
+  if (is.null(data)) return(p("Esperando respuesta de Dropbox…"))
+  tagList(
+    p(class = "stamp", paste("Actualización cada 10 s · Última lectura", snapshot$stamp, "UTC")),
+    div(class = "metrics", lapply(c("Enviada", "Borrador", "Pendiente", "Corrección solicitada"), function(state) {
+      number <- if (state == "Corrección solicitada") sum(data$correction) else sum(data$state == state)
+      div(strong(number), state)
+    })),
+    lapply(1:3, function(id) {
+      count <- sum(data$evaluator == id & data$state == "Enviada")
+      div(class = "track", span(paste("Evaluador", id)), tags$progress(value = count, max = 80),
+          strong(sprintf("%d / 80", count)))
+    }),
+    p(paste(sum(data$state == "Enviada"), "de 240 enviadas ·",
+            sum(tapply(data$state == "Enviada", data$patient, sum) == 4), "de 60 pacientes completos"))
+  )
+}
+
+# Escape all record values through Shiny tags. No raw HTML from user input.
+record_view <- function(record) {
+  data <- export_row(record)
+  dictionary <- export_dictionary()
+  field <- function(key) {
+    value <- data[[key]]
+    if (is.na(value)) return("—")
+    if (key %in% manual) {
+      item <- questions[[key]]
+      if (can_skip(key) && value == 999) return("No evaluable")
+      if (length(item) == 2) return(names(item[[2]])[item[[2]] == value])
+    }
+    if (is.numeric(value)) return(format(round(value, 3), trim = TRUE))
+    as.character(value)
+  }
+  tagList(h3(paste(record$id_archivo, "·", data$evaluacion)),
+    lapply(unique(dictionary$vista), function(view) {
+      items <- dictionary[dictionary$vista == view, ]
+      tags$details(open = if (!nzchar(view)) "open" else NULL,
+        tags$summary(if (nzchar(view)) view else "Datos de la evaluación"),
+        lapply(seq_len(nrow(items)), function(i) {
+          div(class = "measure", span(items$descripcion[i]), strong(field(items$variable[i])))
+        }))
+    }))
+}
+
+# Return the exact keys tied to this ID. Other drafts from the same reader are unrelated.
+study_keys <- function(storage, code, state) {
+  stopifnot(length(code) == 1, grepl("^SWP[0-9]{3}$", code))
+  id <- ceiling(as.integer(substring(code, 4)) / 80)
+  stopifnot(id %in% 1:3, state %in% c("Enviada", "Borrador"))
+  keys <- storage$files()
+  target <- paste0(id, "_", code, ".json")
+  correction <- paste0(id, "_correction_", code, ".json")
+  drafts <- grep(paste0("^", id, "_draft_[[:alnum:]]+[.]json$"), keys, value = TRUE)
+  matches <- Filter(function(key) {
+    draft <- storage$read(key)
+    identical(draft$exam$id_archivo, code)
+  }, drafts)
+  submitted <- target %in% keys
+  stopifnot(identical(submitted, state == "Enviada"), submitted || length(matches) > 0)
+  c(intersect(correction, keys), matches, intersect(target, keys))
+}
+
+# Only study data can be removed. Exclude workbooks, settings and other files.
+active_keys <- function(keys) {
+  grep("^[1-3]_(SWP[0-9]{3}|draft_[[:alnum:]]+|correction_SWP[0-9]{3})[.]json$", keys, value = TRUE)
+}
+
+# Create a complete workbook with submitted rows plus recoverable drafts and requests.
+backup_base <- function(storage, keys, target) {
+  destination <- tempfile(fileext = ".xlsx")
+  on.exit(unlink(destination), add = TRUE)
+  records <- setNames(lapply(keys, storage$read), keys)
+  stopifnot(all(lengths(records) > 0))
+  frozen <- list(files = function() keys, read = function(key) records[[key]])
+  # Split long serialized records below Excel's cell limit.
+  raw_rows <- lapply(keys, function(key) {
+    value <- as.character(record_json(records[[key]]))
+    starts <- seq(1L, nchar(value), by = 14000L)
+    data.frame(archivo = key, parte = seq_along(starts),
+               datos_json = substring(value, starts, starts + 13999L))
+  })
+  now <- Sys.time()
+  info <- data.frame(fecha_utc = format(now, "%Y-%m-%d %H:%M:%S", tz = "UTC"),
+                     alcance = target, usuario = "administrador")
+  export_workbook(frozen, destination, list(Respaldo = do.call(rbind, raw_rows), Control = info))
+  bytes <- readBin(destination, "raw", n = file.size(destination))
+  stopifnot(length(bytes) > 0)
+  stem <- paste0("base_ecocardio_", format(now, "%Y%m%d", tz = "UTC"))
+  existing <- tolower(storage$files())
+  name <- paste0(stem, ".xlsx")
+  i <- 0L
+  while (name %in% existing) {
+    i <- i + 1L
+    name <- sprintf("%s_%02d.xlsx", stem, i)
+  }
+  stopifnot(isTRUE(storage$backup(name, bytes)))
+  name
+}
+
+# Compare revisions again after backup and delete only the verified versions.
+reset_records <- function(storage, target) {
+  # Serialize administrator actions while readers pause their autosaves.
+  lock <- "restableciendo.json"
+  stopifnot(isTRUE(storage$write(lock, list(at = Sys.time()), replace = FALSE)))
+  on.exit(storage$remove(lock), add = TRUE)
+  before <- storage$versions()
+  all_keys <- active_keys(names(before))
+  keys <- if (target$global) all_keys else study_keys(storage, target$code, target$state)
+  stopifnot(length(keys) > 0, all(keys %in% all_keys))
+  backup <- backup_base(storage, all_keys, target$code)
+  after <- storage$versions()
+  stopifnot(identical(before[keys], after[keys]))
+  if (target$global) stopifnot(setequal(all_keys, active_keys(names(after))))
+  for (key in keys) storage$remove_version(key, before[[key]])
+  remaining <- storage$files()
+  stopifnot(!any(keys %in% remaining))
+  if (target$global) stopifnot(!length(active_keys(remaining)))
+  backup
+}
+```
+
+```{r session_setup, include=FALSE}
+# Initialize private session resources only after loading the shared definitions.
 # Load account verifiers from the private server bundle or local application data.
-source("admin.R", local = TRUE, encoding = "UTF-8")
 account_path <- if (file.exists("accounts.rds")) "accounts.rds" else
   file.path(Sys.getenv("LOCALAPPDATA"), "PocusPilot", "accounts.rds")
 accounts <- readRDS(account_path)
 stopifnot(identical(names(accounts), c(paste0("evaluador", 1:3), "administrador")))
 
-source("excel.R", local = TRUE, encoding = "UTF-8")
-source("storage.R", local = TRUE, encoding = "UTF-8")
 root <- file.path("..", "pocus_data")
 storage_label <- "Dropbox local"
 if (file.exists("private_config.rds")) {
@@ -563,5 +1050,262 @@ observeEvent(input$request, {
   req(!"restableciendo.json" %in% safe_storage(storage$files()))
   req(safe_storage(storage$write(path_for(paste0("correction_", code)), request)))
   showNotification("Solicitud registrada para administración")
+})
+```
+
+```{r synthetic_tests, eval=FALSE, include=FALSE, purl=FALSE}
+# Run this chunk alone in RStudio from the project directory to test the document.
+# Extract the production chunks without starting a server or loading live credentials.
+local({
+  script <- tempfile()
+  knitr::purl('pocus_app.Rmd', output = script, documentation = 0L, quiet = TRUE)
+  lines <- readLines(script, encoding = 'UTF-8')
+  boundary <- which(startsWith(lines, 'account_path <-'))
+  stopifnot(length(boundary) == 1L, !any(startsWith(lines, '  script <- tempfile()')))
+  eval(parse(text = lines[seq_len(boundary - 1L)]), envir = environment())
+  # Run against synthetic identifiers only.
+  for (index in seq_len(240)) {
+    code <- sprintf("SWP%03d", index)
+    owner <- ceiling(index / 80)
+    exam <- identify_exam(code, owner)
+    stopifnot(exam$id_paciente == ceiling(index / 4),
+              exam$tipo_evaluacion == c(1:4)[(index - 1) %% 4 + 1])
+    for (other in setdiff(1:3, owner)) stopifnot(is.null(identify_exam(code, other)))
+  }
+
+  # Verify boundary cases and missingness semantics.
+  for (code in c("", "SWP000", "SWP241", "SWP01", "123")) {
+    stopifnot(is.null(identify_exam(code, 1)))
+  }
+  # Check the independent views, skipped details and derived endpoints.
+  stopifnot(sum(spec$type == "calc") == 7, !any(spec$key[spec$type == "calc"] %in% manual),
+            !valid_answer("999", "vi_ddiast"), valid_answer("NE", "vi_ddiast"),
+            !valid_answer("0", "vpel_visible"), !valid_answer("4", "fevi_visual_vpel"),
+            valid_answer("4", "fevi_visual_global"))
+  sample_values <- setNames(as.list(rep("1", length(manual))), manual)
+  sample_values$vi_ddiast <- "50"
+  sample_values$vi_dsist <- "30"
+  sample_values$septum_vi_diast <- sample_values$pp_vi_diast <- "10"
+  sample_values$vci_esp <- "20"
+  sample_values$vci_ins <- "10"
+  out <- encode_answers(sample_values)
+  stopifnot(abs(out$vi_masa_estimada - 181.976) < 1e-7,
+            abs(out$gpr - 0.4) < 1e-7,
+            abs(out$fevi_teicholz - 70.4) < 1e-7,
+            out$fevi_teicholz_mayor_50 == 1,
+            out$vci_colresp == 50, out$vci_colresp_mayor_50 == 2,
+            above_half(50) == 2, above_half(50.01) == 1)
+  # Verify every skip branch and discard stale measurements after a changed answer.
+  stopifnot(is.na(out$masa_vi_index), !any(c("edad", "sexo", "imc", "has", "dm",
+            "tiempo_min", "asc") %in% spec$key))
+  hidden <- sample_values
+  hidden[grep("_visible$", names(hidden))] <- "2"
+  stopifnot(length(applicable(hidden)) == 6, encode_answers(hidden)$fevi_visual_global == 4,
+            is.na(encode_answers(hidden)$vi_masa_estimada), is.na(encode_answers(hidden)$vci_colresp))
+  one <- sample_values
+  one$vpel_va_visible <- one$vpel_vm_visible <- "2"
+  stopifnot(is.na(encode_answers(one)$vpel_va_regurgitacion),
+            is.na(encode_answers(one)$vpel_vm_reumatica), encode_answers(one)$base_vm_regurgitacion == 1)
+  one$papilar_visible <- "2"
+  stopifnot(encode_answers(one)$fevi_visual_global == 3, is.na(encode_answers(one)$papilar_region))
+  # Use an asymmetric example to distinguish collapse from the remaining fraction.
+  breath <- sample_values
+  breath$vci_ins <- "8"
+  stopifnot(encode_answers(breath)$vci_colresp == 60,
+            encode_answers(breath)$vci_colresp_mayor_50 == 1)
+  breath$vci_esp <- "0"
+  stopifnot(is.na(encode_answers(breath)$vci_colresp),
+            is.na(encode_answers(breath)$vci_colresp_mayor_50))
+  for (view in c("vpel", "base", "papilar", "apical")) {
+    for (answer in c("2", "3", "4")) {
+      changed <- sample_values
+      changed[[paste0(view, "_derrame")]] <- answer
+      result <- encode_answers(changed)
+      stopifnot(is.na(result[[paste0(view, "_region")]]),
+                is.na(result[[paste0(view, "_cantidad")]]))
+    }
+  }
+  missing <- sample_values
+  missing$vi_ddiast <- missing$vci_esp <- "NE"
+  out <- encode_answers(missing)
+  stopifnot(out$vi_ddiast == 999, all(is.na(unlist(out[spec$key[spec$type == "calc"]]))))
+  message("Assignment and coding tests passed.")
+  # Exercise the actual R Markdown chunks with temporary synthetic storage.
+  library(shiny)
+  sandbox <- tempfile()
+  # Isolate tests from all live accounts and data.
+  test_accounts <- setNames(vapply(1:4, function(i) bcrypt::hashpw(paste0("test", i), bcrypt::gensalt(4)),
+                                  character(1)), c(paste0("evaluador", 1:3), "administrador"))
+  lines[startsWith(lines, "accounts <-")] <- "accounts <- test_accounts"
+  lines[startsWith(lines, "if (file.exists")] <- "if (FALSE) {"
+  lines[startsWith(lines, "  if (Sys.getenv")] <- "  if (FALSE) {"
+  lines[startsWith(lines, "root <-")] <- "root <- sandbox"
+  server <- function(input, output, session) {
+    eval(parse(text = lines), envir = environment())
+  }
+  testServer(server, {
+    session$setInputs(username = "evaluador1", password = "test1", login = 1)
+    stopifnot(!is_admin(), inherits(try(require_admin(), silent = TRUE), "try-error"))
+    session$setInputs(first_name = "Ana", last_name = "Prueba", reader = "3", enter = 1)
+    stopifnot(owner() == 1)
+    session$setInputs(code = "SWP004", open = 1)
+    stopifnot(!is.null(output$screen), active()$exam$id_archivo == "SWP004")
+    session$setInputs(q0_vi_ddiast = 55, q0_vpel_visible = "1")
+  })
+  testServer(server, {
+    session$setInputs(username = "evaluador1", password = "test1", login = 1)
+    stopifnot(!is_admin(), inherits(try(require_admin(), silent = TRUE), "try-error"))
+    session$setInputs(first_name = "Ana", last_name = "Prueba", reader = "3", enter = 1)
+    stopifnot(active()$saved$vi_ddiast == "55")
+    values <- lapply(exam_questions(active()$exam), function(x) "1")
+    names(values) <- paste0("q0_", names(values))
+    do.call(session$setInputs, values)
+    session$setInputs(check = 1)
+    stopifnot(length(review()) == length(manual), grepl("min", output$timer), active()$exam$nombre_evaluador == "Ana Prueba")
+    # Verify both review subheadings before submission.
+    stopifnot(sum(grepl("<h5>", vapply(lapply(unique(spec[names(review()), "section"]), review_heading), as.character, character(1)), fixed = TRUE)) == 2)
+    session$setInputs(submit = 1)
+    stopifnot(is.null(active()), length(completed()) == 1)
+  })
+  testServer(server, {
+    session$setInputs(username = "evaluador1", password = "test1", login = 1)
+    stopifnot(!is_admin(), inherits(try(require_admin(), silent = TRUE), "try-error"))
+    session$setInputs(first_name = "Ana", last_name = "Prueba", reader = "3", enter = 1)
+    session$setInputs(code = "SWP004", open = 1)
+    stopifnot(is.null(active()), identical(completed(), "SWP004"))
+    session$setInputs(request_code = "SWP004", request = 1)
+    stopifnot(path_for("correction_SWP004") %in% storage$files())
+  })
+  # Reject credentials in personal name fields and never echo names in the header.
+  testServer(server, {
+    session$setInputs(username = "evaluador1", password = "test1", login = 1)
+    session$setInputs(first_name = "evaluador1", last_name = "test1", enter = 1)
+    stopifnot(is.null(owner()), is.null(reader_name()))
+    session$setInputs(first_name = "Nombre", last_name = "test1", enter = 2)
+    stopifnot(is.null(owner()))
+    session$setInputs(first_name = "Ana", last_name = "Prueba", enter = 3)
+    session$setInputs(code = "SWP003", open = 1)
+    stopifnot(!grepl("Ana Prueba", output$screen$html),
+              grepl("Ventana paraesternal eje largo", output$screen$html))
+  })
+  # Check rejection, role separation and real-time status for the administrator.
+  testServer(server, {
+    session$setInputs(username = "administrador", password = "invalid", login = 1)
+    stopifnot(is.null(account()), is.null(owner()), !is_admin())
+  })
+  testServer(server, {
+    session$setInputs(username = "administrador", password = "test4", login = 1)
+    session$setInputs(filter_owner = "0", filter_state = "Todos", filter_code = "")
+    stopifnot(is_admin(), is.null(owner()), nrow(status_data()) == 240,
+              sum(status_data()$correction) == 1, sum(status_data()$state == "Enviada") == 1)
+    session$setInputs(selected_study = "SWP004")
+    stopifnot(!is.null(output$record_panel_body), !is.null(output$study_list), !is.null(output$summary_panel))
+    storage$write("2_draft_account.json", list(exam = identify_exam("SWP081", 2)))
+    session$elapse(10100)
+    stopifnot(status_data()$state[81] == "Borrador")
+  })
+  # Ensure a duplicate never changes the initial submitted record.
+  store <- local_store(sandbox)
+  stopifnot(!store$write("1_SWP004.json", list(test = TRUE), replace = FALSE),
+            store$read("1_SWP004.json")$nombre_evaluador == "Ana Prueba")
+  message("Synthetic Shiny workflow passed.")
+
+  # Simulate the Dropbox endpoints without a network connection or real secrets.
+  responses <- list(
+    list(200, '{"access_token":"test","expires_in":14400}'),
+    list(200, '{"entries":[{"name":"1_SWP001.json"}],"has_more":true,"cursor":"test"}'),
+    list(200, '{"entries":[],"has_more":false}'),
+    list(200, '{"name":"1_SWP001.json"}'),
+    list(409, '{"error_summary":"path/conflict/file/"}'),
+    list(200, '{"name":"Médico"}'),
+    list(409, '{"error_summary":"path/not_found/"}'),
+    list(200, '{}'),
+    list(503, '{}')
+  )
+  mock_request <- function(request) {
+    result <- responses[[1]]
+    responses <<- responses[-1]
+    httr2::response(status_code = result[[1]], headers = list("content-type" = "application/json"),
+                    body = charToRaw(result[[2]]))
+  }
+  remote <- dropbox_store(list(key = "test", refresh = "test"), mock_request)
+  key <- "1_SWP001.json"
+  stopifnot(identical(remote$files(), key),
+            remote$write(key, list(x = 1), FALSE),
+            !remote$write(key, list(x = 2), FALSE),
+            remote$read(key)$name == "Médico",
+            is.null(remote$read(key)))
+  invisible(remote$remove(key))
+  stopifnot(inherits(try(remote$files(), silent = TRUE), "try-error"),
+            !length(responses))
+  message("Simulated Dropbox API tests passed.")
+  # Round-trip two synthetic modalities and verify exclusions, types and labels.
+  pocus <- store$read("1_SWP004.json")
+  pocus$id_archivo <- "SWP001"
+  pocus$tipo_evaluacion <- 1
+  pocus$vd_diast <- 999
+  pocus$apical_region <- NULL
+  pocus$nombre_evaluador <- "María Prueba"
+  pocus$nombres_evaluador <- pocus$apellidos_evaluador <- NULL
+  stopifnot(store$write("1_SWP001.json", pocus), store$write("1_draft_test.json", list(exam = pocus)))
+  workbook <- tempfile(fileext = ".xlsx")
+  export_workbook(store, workbook)
+  table_data <- readxl::read_excel(workbook)
+  dictionary <- readxl::read_excel(workbook, sheet = "Diccionario")
+  stopifnot(nrow(table_data) == 2, identical(table_data$id_archivo, c("SWP001", "SWP004")),
+            table_data$vd_diast[1] == 999, table_data$fevi_teicholz[2] == 0,
+            table_data$nombre_evaluador[1] == "María Prueba",
+            is.na(table_data$nombres_evaluador[1]), table_data$nombres_evaluador[2] == "Ana",
+            table_data$apellidos_evaluador[2] == "Prueba", table_data$id_evaluador[2] == 1,
+            table_data$etiqueta_evaluador[2] == "Evaluador 1",
+            !anyNA(table_data$fecha_guardado_utc),
+            setequal(names(table_data), dictionary$variable))
+  message("Excel round-trip passed.")
+  export_workbook(local_store(tempfile()), workbook)
+  stopifnot(nrow(readxl::read_excel(workbook)) == 0)
+  message("Empty workbook passed.")
+
+  # Use isolated storage for every reset test, including backup and permission failures.
+  testServer(server, {
+    session$setInputs(username = "evaluador1", password = "test1", login = 1)
+    session$setInputs(selected_study = "SWP004", reset_study = 1, reset_all = 1)
+    session$setInputs(confirm_id = "RESTABLECER TODO", confirm_reset = 1)
+    stopifnot(is.null(pending_reset()), "1_SWP004.json" %in% storage$files())
+  })
+  testServer(server, {
+    session$setInputs(username = "administrador", password = "test4", login = 1)
+    session$setInputs(selected_study = "SWP004", reset_study = 1)
+    session$setInputs(confirm_id = "SWP005", confirm_reset = 1)
+    stopifnot("1_SWP004.json" %in% storage$files())
+    session$setInputs(confirm_id = "SWP004", confirm_reset = 2)
+    stopifnot(nrow(status_data()) == 240, status_data()$state[4] == "Pendiente", !status_data()$correction[4],
+              status_data()$state[1] == "Enviada", status_data()$state[81] == "Borrador")
+    backups <- grep("[.]xlsx$", storage$files(), value = TRUE)
+    stopifnot(length(backups) == 1, nrow(readxl::read_excel(file.path(sandbox, backups))) == 2)
+  })
+  # The original account can now re-open the same ID from a blank form.
+  testServer(server, {
+    session$setInputs(username = "evaluador1", password = "test1", login = 1)
+    session$setInputs(first_name = "Ana", last_name = "Prueba", enter = 1)
+    session$setInputs(code = "SWP004", open = 1)
+    stopifnot(active()$exam$id_archivo == "SWP004", !length(active()$saved), active()$seconds == 0)
+  })
+  # A failed verification cannot trigger any deletion.
+  failed <- store
+  failed$backup <- function(key, bytes) FALSE
+  original <- store$files()
+  stopifnot(inherits(try(reset_records(failed, list(global = TRUE, code = "RESTABLECER TODO")),
+                         silent = TRUE), "try-error"), identical(store$files(), original))
+  testServer(server, {
+    session$setInputs(username = "administrador", password = "test4", login = 1)
+    session$setInputs(reset_all = 1)
+    session$setInputs(cancel_reset = 1)
+    stopifnot(is.null(pending_reset()), identical(storage$files(), original))
+    session$setInputs(reset_all = 2)
+    session$setInputs(confirm_id = "RESTABLECER TODO", confirm_reset = 1)
+    stopifnot(all(status_data()$state == "Pendiente"), !length(active_keys(storage$files())),
+              length(grep("[.]xlsx$", storage$files())) == 2)
+  })
+  message("Reset, backup, re-evaluation and authorization tests passed.")
 })
 ```
