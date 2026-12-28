@@ -389,7 +389,7 @@ status_table <- function(storage) {
   state <- ifelse(files %in% keys, "Enviada", ifelse(codes %in% in_progress, "Borrador", "Pendiente"))
   data.frame(code = codes, evaluator = readers, patient = ceiling(index / 4),
              study = rep(c("POCUS 1", "POCUS 2", "POCUS 3", "Transtorácico"), 60),
-             legacy_draft = codes %in% in_progress[!endsWith(drafts, "_draft_account.json")] & state == "Borrador",
+             legacy_draft = codes %in% in_progress[!grepl("_draft_(account|SWP[0-9]{3})[.]json$", drafts)] & state == "Borrador",
              state = state, correction = requests %in% keys, key = files)
 }
 
@@ -515,6 +515,58 @@ backup_base <- function(storage, keys, target) {
   }
   stopifnot(isTRUE(storage$backup(name, bytes)))
   name
+}
+
+# Rebuild only editable inputs. Recalculate derived values at the next submission.
+returned_draft <- function(record, exam) {
+  stopifnot(identical(record$id_archivo, exam$id_archivo),
+            isTRUE(record$id_evaluador == exam$id_evaluador))
+  values <- setNames(lapply(manual, function(key) {
+    x <- record[[key]]
+    if (is.null(x) || is.na(x)) {
+      if (key %in% window_keys && key %in% names(record)) return("not_acquired")
+      return("")
+    }
+    if (x == 999 && spec[key, "type"] == "mm") return("NE")
+    as.character(x)
+  }), manual)
+  seconds <- record$tiempo_interpretacion_min
+  if (is.null(seconds)) seconds <- 0
+  stopifnot(is.finite(seconds), seconds >= 0)
+  list(exam = exam, answers = applicable(values), seconds = seconds * 60)
+}
+
+# Verify the dated backup and the new draft before retiring the submitted version.
+return_study <- function(storage, target) {
+  lock <- "restableciendo.json"
+  stopifnot(isTRUE(storage$write(lock, list(at = Sys.time()), replace = FALSE)))
+  on.exit(storage$remove(lock), add = TRUE)
+  exam <- identify_exam(target$code, target$id)
+  stopifnot(!is.null(exam))
+  key <- paste0(target$id, "_", target$code, ".json")
+  draft_key <- paste0(target$id, "_draft_", target$code, ".json")
+  before <- storage$versions()
+  stopifnot(identical(before[[key]], target$rev))
+  related <- study_keys(storage, target$code, "Enviada")
+  stopifnot(!any(grepl("_draft_", related)))
+  draft <- returned_draft(storage$read(key), exam)
+  backup <- backup_base(storage, active_keys(names(before)), target$code)
+  stopifnot(identical(storage$versions()[[key]], target$rev),
+            isTRUE(storage$write(draft_key, draft, replace = FALSE)))
+  # Roll back only this staged copy if the original still exists unchanged.
+  staged <- storage$versions()[[draft_key]]
+  on.exit({
+    versions <- storage$versions()
+    if (key %in% names(versions) && identical(versions[[key]], target$rev) &&
+        identical(versions[[draft_key]], staged)) storage$remove_version(draft_key, staged)
+  }, add = TRUE, after = FALSE)
+  saved <- storage$read(draft_key)
+  stopifnot(identical(saved$exam$id_archivo, target$code),
+            identical(saved$answers, draft$answers),
+            isTRUE(all.equal(saved$seconds, draft$seconds, tolerance = 1e-6)))
+  storage$remove_version(key, target$rev)
+  for (request in setdiff(related, key)) storage$remove_version(request, before[[request]])
+  backup
 }
 
 # Compare revisions again after backup and delete only the verified versions.
@@ -772,11 +824,47 @@ output$record_panel_body <- renderUI({
   req(length(pos) == 1, !is.na(pos))
   if (data$state[pos] == "Pendiente") return(p(paste(data$code[pos], "· Pendiente")))
   controls <- div(class = "actions", strong(paste(data$code[pos], "· Evaluador", data$evaluator[pos])),
+                  if (data$state[pos] == "Enviada")
+                    actionButton("return_study", "Devolver a borrador", class = "btn-primary"),
                   actionButton("reset_study", "Restablecer evaluación", class = "btn-danger"))
   if (data$state[pos] == "Borrador") return(tagList(controls, p("Borrador sin enviar.")))
   record <- safe_storage(storage$read(data$key[pos]))
   req(identical(record$id_archivo, data$code[pos]))
   tagList(controls, record_view(record))
+})
+
+# Bind confirmation to one submitted revision and check the role on both actions.
+pending_return <- reactiveVal(NULL)
+observeEvent(input$return_study, {
+  require_admin()
+  data <- req(status_data())
+  i <- match(req(input$selected_study), data$code)
+  req(!is.na(i), data$state[i] == "Enviada")
+  rev <- req(safe_storage(storage$versions()[[data$key[i]]]))
+  pending_return(list(code = data$code[i], id = data$evaluator[i], rev = rev))
+  showModal(modalDialog(title = paste("Devolver a borrador", data$code[i]), easyClose = FALSE,
+    p(paste("El evaluador", data$evaluator[i], "podrá editar y reenviar esta evaluación.")),
+    p("Se guardará un respaldo con fecha. Se conservarán las respuestas y el tiempo acumulado. El estudio dejará de figurar entre los enviados hasta que se reenvíe."),
+    footer = tagList(actionButton("cancel_return", "Cancelar"),
+                     actionButton("confirm_return", "Devolver a borrador", class = "btn-primary"))))
+})
+observeEvent(input$cancel_return, {
+  pending_return(NULL)
+  removeModal()
+})
+observeEvent(input$confirm_return, {
+  require_admin()
+  target <- req(pending_return())
+  pending_return(NULL)
+  removeModal()
+  req(identical(target$code, input$selected_study))
+  backup <- tryCatch(return_study(storage, target), error = function(e) NULL)
+  refresh_after_reset(refresh_after_reset() + 1L)
+  if (is.null(backup)) {
+    showNotification("No se pudo confirmar el cambio. Actualiza el panel y verifica el estado.", type = "error")
+  } else {
+    showNotification(paste(target$code, "en borrador. Respaldo", backup), duration = 10)
+  }
 })
 
 # Require a fresh, scope-specific confirmation in the authenticated session.
@@ -835,13 +923,25 @@ observeEvent(input$confirm_reset, {
   }
 })
 
-# Assign each authenticated reader a single persistent draft.
-draft_path <- function() path_for("draft_account")
+# Keep each returned study separate from the ordinary account draft.
+draft_path <- function() isolate(active()$draft_key)
+returned_codes <- reactiveVal(character())
+observe({
+  id <- req(owner())
+  req(is.null(active()))
+  invalidateLater(15000, session)
+  keys <- safe_storage(storage$files())
+  req(!"restableciendo.json" %in% keys)
+  done <- substr(grep(paste0("^", id, "_SWP[0-9]{3}[.]json$"), keys, value = TRUE), 3, 8)
+  returned <- grep(paste0("^", id, "_draft_SWP[0-9]{3}[.]json$"), keys, value = TRUE)
+  completed(done)
+  returned_codes(setdiff(substr(returned, 9, 14), done))
+})
 # A deleted draft must not be recreated by an open browser after a reset.
 draft_saved <- reactiveVal(FALSE)
 can_continue <- function() {
   keys <- safe_storage(storage$files())
-  if ("restableciendo.json" %in% keys) return(FALSE)
+  if ("restableciendo.json" %in% keys || path_for(isolate(active())$exam$id_archivo) %in% keys) return(FALSE)
   if (isolate(draft_saved()) && !draft_path() %in% keys) {
     active(NULL)
     review(NULL)
@@ -873,7 +973,7 @@ list_completed <- function(id) {
 }
 
 # Use fresh input identifiers whenever an examination opens.
-start_exam <- function(exam, answers = list(), seconds = 0) {
+start_exam <- function(exam, answers = list(), seconds = 0, draft_key = path_for("draft_account")) {
   draft_saved(length(answers) > 0)
   exam$tipo_acceso <- "evaluador"
   # Preserve compound names exactly as supplied, independently of the account ID.
@@ -881,7 +981,7 @@ start_exam <- function(exam, answers = list(), seconds = 0) {
   exam$apellidos_evaluador <- reader_parts()$last
   exam$nombre_evaluador <- reader_name()
   exam$etiqueta_evaluador <- paste("Evaluador", owner())
-  active(list(exam = exam, saved = answers, seconds = seconds,
+  active(list(exam = exam, draft_key = draft_key, saved = answers, seconds = seconds,
               prefix = paste0("q", revision(), "_")))
 }
 observeEvent(input$enter, {
@@ -922,7 +1022,17 @@ observeEvent(input$open, {
     showNotification("Identificador fuera de su asignación o ya enviado.", type = "error")
     return()
   }
-  start_exam(exam)
+  # Only the assigned reader can reach the approved copy through the normal ID check.
+  key <- path_for(paste0("draft_", exam$id_archivo))
+  keys <- safe_storage(storage$files())
+  req(!"restableciendo.json" %in% keys, !path_for(exam$id_archivo) %in% keys)
+  if (key %in% keys) {
+    draft <- req(safe_storage(storage$read(key)))
+    req(identical(draft$exam$id_archivo, exam$id_archivo))
+    start_exam(exam, draft$answers, draft$seconds, key)
+  } else {
+    start_exam(exam)
+  }
 })
 
 # Tell browsers which fields are credentials and which are personal names.
@@ -962,6 +1072,8 @@ output$screen <- renderUI({
   current <- active()
   if (is.null(current)) return(tagList(status, tags$section(
     if (count == 80) "Evaluaciones completadas" else tagList(
+      if (length(returned_codes())) p(strong("Borradores para corregir"),
+        br(), paste(returned_codes(), collapse = ", "), br(), "Escribe el ID para editar y reenviar."),
       textInput("code", "Identificador del estudio", placeholder = "SWP001"),
       actionButton("open", "Abrir evaluación", class = "btn-primary")),
     hr(), textInput("request_code", "Solicitar corrección de un estudio enviado"),
@@ -1423,6 +1535,51 @@ local({
     stopifnot(all(status_data()$state == "Pendiente"), !length(active_keys(storage$files())),
               length(grep("[.]xlsx$", storage$files())) == 2)
   })
+  # Exercise reopening without touching any production records.
+  example <- sample_values
+  example$vci_visible <- "not_acquired"
+  example$vi_ddiast <- "NE"
+  example$base_defectos_segmentarios <- "2"
+  original <- c(identify_exam("SWP161", 3), encode_answers(example),
+                list(etiqueta_evaluador = "Evaluador 3", tipo_acceso = "evaluador",
+                     tiempo_interpretacion_min = 3.5, fecha_guardado = Sys.time()))
+  stopifnot(store$write("3_SWP161.json", original))
+  # Ensure the backup fixture can be exported independently of the failure test.
+  stopifnot(nrow(export_row(store$read("3_SWP161.json"))) == 1)
+  target <- list(id = 3, code = "SWP161", rev = store$versions()[["3_SWP161.json"]])
+  stopifnot(inherits(try(return_study(failed, target), silent = TRUE), "try-error"),
+            "3_SWP161.json" %in% store$files(), !"3_draft_SWP161.json" %in% store$files())
+  testServer(server, {
+    session$setInputs(username = "evaluador3", password = "test3", login = 1)
+    session$setInputs(selected_study = "SWP161", return_study = 1, confirm_return = 1)
+    stopifnot(is.null(pending_return()), "3_SWP161.json" %in% storage$files())
+  })
+  testServer(server, {
+    session$setInputs(username = "administrador", password = "test4", login = 1)
+    session$setInputs(selected_study = "SWP161", return_study = 1)
+    session$setInputs(cancel_return = 1)
+    stopifnot(status_data()$state[161] == "Enviada")
+    session$setInputs(return_study = 2)
+    session$setInputs(confirm_return = 1)
+    stopifnot(status_data()$state[161] == "Borrador", !status_data()$legacy_draft[161])
+  })
+  testServer(server, {
+    session$setInputs(username = "evaluador3", password = "test3", login = 1)
+    session$setInputs(first_name = "Ana", last_name = "Prueba", enter = 1)
+    stopifnot("SWP161" %in% returned_codes())
+    session$setInputs(code = "SWP161", open = 1)
+    values <- active()$saved
+    stopifnot(values$vi_ddiast == "NE", values$vci_visible == "not_acquired",
+              active()$seconds == 210, draft_path() == "3_draft_SWP161.json")
+    values$vi_ddiast <- "52"
+    names(values) <- paste0("q0_", names(values))
+    do.call(session$setInputs, values)
+    session$setInputs(check = 1)
+    session$setInputs(submit = 1)
+    stopifnot(is.null(active()), storage$read("3_SWP161.json")$vi_ddiast == 52,
+              !"3_draft_SWP161.json" %in% storage$files())
+  })
+  message("Return, edit and resubmit passed.")
   message("Reset, backup, re-evaluation and authorization tests passed.")
 })
 ```
