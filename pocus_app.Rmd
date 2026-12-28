@@ -47,9 +47,15 @@ choices <- list(
 
 # Build the manual form only. Computed fields never reach the review modal.
 manual <- spec$key[spec$type != "calc"]
+# Only acquisition windows can be missing. The two valve controls stay binary.
+window_keys <- paste0(c("vpel", "gv", "base", "papilar", "apical", "vci"), "_visible")
+stopifnot(all(window_keys %in% manual))
 questions <- setNames(lapply(manual, function(key) {
   item <- spec[key, ]
   label <- paste0(item$title, if (item$type == "mm") " (mm)" else "")
+  if (key %in% window_keys) {
+    return(list(label, c(choices$visible, "Imagen no adquirida" = "not_acquired")))
+  }
   if (item$type %in% names(choices)) list(label, choices[[item$type]]) else list(label)
 }), manual)
 exam_questions <- function(exam) questions
@@ -117,13 +123,16 @@ encode_answers <- function(values) {
   stopifnot(all(purrr::imap_lgl(answers, valid_answer)))
   raw <- setNames(lapply(manual, function(key) {
     value <- answers[[key]]
-    if (is.null(value)) return(NA_real_)
+    if (is.null(value) || identical(value, "not_acquired")) return(NA_real_)
     if (identical(value, "NE")) return(999)
     as.numeric(value)
   }), manual)
   # Apply the codebook's global visual EF codes when a required view is missing.
   absent <- sum(c(raw$vpel_visible, raw$papilar_visible) == 2, na.rm = TRUE)
-  if (absent > 0) raw$fevi_visual_global <- if (absent == 2) 4 else 3
+  # A non-acquired view takes precedence over poor image quality.
+  if (anyNA(c(raw$vpel_visible, raw$papilar_visible))) {
+    raw$fevi_visual_global <- NA_real_
+  } else if (absent > 0) raw$fevi_visual_global <- if (absent == 2) 4 else 3
   clean <- purrr::imap(raw, function(value, key) {
     if (can_skip(key) && isTRUE(value == 999)) NA_real_ else value
   })
@@ -308,6 +317,9 @@ export_dictionary <- function() {
   clinical$origen[spec$key == "masa_vi_index"] <- "Después de unir ASC"
   clinical$notas[spec$key == "masa_vi_index"] <- "En blanco hasta unir ASC. Masa del VI (g) / ASC (m²)."
   clinical$codigo[spec$type == "visible"] <- "1 = Sí | 2 = No visible / no evaluable"
+  clinical$codigo[spec$key %in% window_keys] <- "1 = Sí | 2 = No visible / no evaluable | En blanco = Imagen no adquirida"
+  clinical$notas[spec$key == "fevi_visual_global"] <- paste(clinical$notas[spec$key == "fevi_visual_global"],
+    "Si no se adquirió alguna de las dos vistas necesarias, se deja en blanco.")
   rbind(meta, clinical)
 }
 
@@ -404,6 +416,7 @@ record_view <- function(record) {
   dictionary <- export_dictionary()
   field <- function(key) {
     value <- data[[key]]
+    if (is.na(value) && key %in% window_keys) return("Imagen no adquirida")
     if (is.na(value)) return("—")
     if (key %in% manual) {
       item <- questions[[key]]
@@ -940,9 +953,31 @@ output$screen <- renderUI({
         })
       )
     }
-    tags$section(h2(section_title(title)), group_fields(title), nested)
+    panel <- tags$section(h2(section_title(title)), group_fields(title), nested)
+    if (title != spec["fevi_visual_global", "section"]) return(panel)
+    # Hide the global heading along with its question when a required view is absent.
+    rule <- paste(sprintf("input.%s%s === '1'", current$prefix, parents("fevi_visual_global")), collapse = " && ")
+    conditionalPanel(rule, panel)
   })
-  tagList(status, h3(current$exam$id_archivo),
+  # Advance only on deliberate clicks, never when restoring a draft.
+  advance <- tags$script(HTML("
+    (function(){
+      const screen = document.getElementById('screen');
+      if (!screen || screen.dataset.advance) return;
+      screen.dataset.advance = '1';
+      screen.addEventListener('change', function(e){
+        if (!e.isTrusted || e.target.value !== 'not_acquired') return;
+        const section = e.target.closest('section');
+        setTimeout(function(){
+          const panels = Array.from(screen.querySelectorAll('section'));
+          const next = panels.slice(panels.indexOf(section)+1).find(el => el.offsetHeight > 0);
+          const target = next || document.getElementById('check');
+          if (target) target.scrollIntoView({block: 'start'});
+        }, 120);
+      });
+    })();
+  "))
+  tagList(advance, status, h3(current$exam$id_archivo),
           textOutput("timer"), panels,
           textOutput("draft_status"),
           actionButton("check", "Revisar respuestas", class = "btn-primary"))
@@ -1102,6 +1137,21 @@ local({
   # Verify every skip branch and discard stale measurements after a changed answer.
   stopifnot(is.na(out$masa_vi_index), !any(c("edad", "sexo", "imc", "has", "dm",
             "tiempo_min", "asc") %in% spec$key))
+  # A deliberate missing selection must survive review but never enter analysis as a number.
+  stopifnot(!valid_answer("", "vpel_visible"), !valid_answer("not_acquired", "vpel_vm_visible"),
+            !valid_answer("not_acquired", "vpel_va_visible"))
+  for (window in window_keys) {
+    changed <- sample_values
+    changed[[window]] <- "not_acquired"
+    result <- encode_answers(changed)
+    children <- manual[vapply(manual, function(key) window %in% parents(key), logical(1))]
+    stopifnot(valid_answer(changed[[window]], window), length(children) > 0,
+              all(is.na(unlist(result[c(window, children)]))))
+  }
+  changed[window_keys] <- "not_acquired"
+  stopifnot(length(applicable(changed)) == 6, all(is.na(unlist(encode_answers(changed)))))
+  changed$papilar_visible <- "2"
+  stopifnot(is.na(encode_answers(changed)$fevi_visual_global))
   hidden <- sample_values
   hidden[grep("_visible$", names(hidden))] <- "2"
   stopifnot(length(applicable(hidden)) == 6, encode_answers(hidden)$fevi_visual_global == 4,
