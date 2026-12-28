@@ -35,6 +35,7 @@ rownames(spec) <- spec$key
 
 # Assign explicit codes. Visual estimates are separate from quantitative EF.
 choices <- list(
+  acquisition = c("Sí" = 1, "No" = 2),
   visible = c("Sí" = 1, "No visible / no evaluable" = 2),
   quality = c("Óptima" = 1, "Aceptable/subóptima" = 2, "Deficiente" = 3),
   finding = c("Sí" = 1, "No" = 2, "No determinable" = 3, "No evaluable" = 4),
@@ -61,8 +62,25 @@ questions <- setNames(lapply(manual, function(key) {
 exam_questions <- function(exam) questions
 can_skip <- function(key) spec[key, "type"] == "mm"
 
+# Color Doppler acquisitions are independent of grayscale visibility.
+color_groups <- list(vpel_color = c("vpel_va_regurgitacion", "vpel_vm_regurgitacion"),
+                     gv_color = "gv_va_regurgitacion")
+# Keep earlier findings available in legacy drafts until acquisition is confirmed.
+draft_answers <- function(values) {
+  result <- applicable(values)
+  for (stem in names(color_groups)) {
+    if (!isTRUE(nzchar(values[[stem]]))) {
+      keys <- intersect(color_groups[[stem]], names(values))
+      result[keys] <- values[keys]
+    }
+  }
+  result
+}
+
 # Use the same dependency rules on screen and when validating submissions.
 parents <- function(key) {
+  if (key %in% names(color_groups)) return(character())
+  for (stem in names(color_groups)) if (key %in% color_groups[[stem]]) return(stem)
   # Each section belongs to one window. Global EF relies on two views.
   if (key == "fevi_visual_global") return(c("vpel_visible", "papilar_visible"))
   window <- if (startsWith(spec[key, "section"], "VPEL")) "vpel" else
@@ -533,7 +551,7 @@ returned_draft <- function(record, exam) {
   seconds <- record$tiempo_interpretacion_min
   if (is.null(seconds)) seconds <- 0
   stopifnot(is.finite(seconds), seconds >= 0)
-  list(exam = exam, answers = applicable(values), seconds = seconds * 60)
+  list(exam = exam, answers = draft_answers(values), seconds = seconds * 60)
 }
 
 # Verify the dated backup and the new draft before retiring the submitted version.
@@ -1116,7 +1134,15 @@ output$screen <- renderUI({
             radio.dispatchEvent(new Event('change', {bubbles: true}));
           });
         }
-        if (!e.isTrusted || e.target.value !== 'not_acquired') return;
+        // Skip an unacquired color study without retaining previous valve selections.
+        const skipColor = /_(vpel|gv)_color$/.test(e.target.name) && e.target.value === '2';
+        if (!e.isTrusted || (!skipColor && e.target.value !== 'not_acquired')) return;
+        if (skipColor) {
+          e.target.closest('section').querySelectorAll('input[name$=_regurgitacion]:checked').forEach(function(radio) {
+            radio.checked = false;
+            radio.dispatchEvent(new Event('change', {bubbles: true}));
+          });
+        }
         const section = e.target.closest('section');
         setTimeout(function(){
           const panels = Array.from(screen.querySelectorAll('section'));
@@ -1160,7 +1186,7 @@ observe({
 })
 observe({
   current <- req(active())
-  values <- applicable(answers())
+  values <- draft_answers(answers())
   if (!any(nzchar(unlist(values)))) return()
   invalidateLater(5000, session)
   if (!can_continue()) return()
@@ -1317,13 +1343,25 @@ local({
     stopifnot(valid_answer(changed[[window]], window), length(children) > 0,
               all(is.na(unlist(result[c(window, children)]))))
   }
+  # Verify both acquisition paths and keep skipped findings missing.
+  for (stem in names(color_groups)) {
+    keys <- color_groups[[stem]]
+    changed <- sample_values
+    changed[[stem]] <- "2"
+    stopifnot(all(is.na(unlist(encode_answers(changed)[keys]))),
+              !any(keys %in% names(applicable(changed))), !valid_answer("3", stem))
+    changed[[stem]] <- ""
+    stopifnot(all(keys %in% names(draft_answers(changed))))
+  }
   changed[window_keys] <- "not_acquired"
-  stopifnot(length(applicable(changed)) == 6, all(is.na(unlist(encode_answers(changed)))))
+  changed[names(color_groups)] <- "2"
+  stopifnot(length(applicable(changed)) == 8, all(is.na(unlist(encode_answers(changed)[setdiff(spec$key, names(color_groups))]))))
   changed$papilar_visible <- "2"
   stopifnot(is.na(encode_answers(changed)$fevi_visual_global))
   hidden <- sample_values
   hidden[grep("_visible$", names(hidden))] <- "2"
-  stopifnot(length(applicable(hidden)) == 6, encode_answers(hidden)$fevi_visual_global == 4,
+  hidden[names(color_groups)] <- "2"
+  stopifnot(length(applicable(hidden)) == 8, encode_answers(hidden)$fevi_visual_global == 4,
             is.na(encode_answers(hidden)$vi_masa_estimada), is.na(encode_answers(hidden)$vci_colresp))
   one <- sample_values
   # Match the aortic scale and omit mitral quality when its valve is hidden.
@@ -1332,7 +1370,7 @@ local({
   one$vpel_vm_visible <- "2"
   stopifnot(is.na(encode_answers(one)$vpel_vm_calidad), encode_answers(one)$vpel_va_calidad == 1)
   one$vpel_va_visible <- one$vpel_vm_visible <- "2"
-  stopifnot(is.na(encode_answers(one)$vpel_va_regurgitacion),
+  stopifnot(encode_answers(one)$vpel_va_regurgitacion == 1, encode_answers(one)$vpel_vm_regurgitacion == 1,
             is.na(encode_answers(one)$vpel_vm_reumatica), encode_answers(one)$base_vm_regurgitacion == 1)
   one$papilar_visible <- "2"
   stopifnot(encode_answers(one)$fevi_visual_global == 3, is.na(encode_answers(one)$papilar_region))
