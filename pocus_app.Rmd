@@ -80,15 +80,24 @@ parents <- function(key) {
   }
   required
 }
-segment_question <- "vpel_defectos_segmentarios"
-segment_keys <- grep("^vpel_defecto_", manual, value = TRUE)
-stopifnot(length(segment_keys) == 4)
-segment_rule <- paste("Si eliges «Sí» o «No determinable», evalúa cada uno de los cuatro segmentos.",
-                      "Si eliges «No» o «No evaluable», se registrará esa misma respuesta en los cuatro segmentos automáticamente.")
+# Keep the two projections independent when applying a shared response.
+segment_groups <- list(
+  vpel_defectos_segmentarios = grep("^vpel_defecto_", manual, value = TRUE),
+  base_defectos_segmentarios = grep("^base_defecto_", manual, value = TRUE)
+)
+stopifnot(all(lengths(segment_groups) == c(4, 6)), all(names(segment_groups) %in% manual))
+segment_keys <- unlist(segment_groups, use.names = FALSE)
+segment_parent <- setNames(rep(names(segment_groups), lengths(segment_groups)), segment_keys)
+segment_counts <- setNames(c("cuatro", "seis"), names(segment_groups))
+segment_rule <- function(stem) {
+  sprintf(paste("Si eliges «Sí» o «No determinable», evalúa cada uno de los %s segmentos.",
+                "Si eliges «No» o «No evaluable», se registrará esa misma respuesta en todos ellos automáticamente."),
+          segment_counts[[stem]])
+}
 applicable <- function(values) {
   keep <- vapply(names(values), function(key) {
     # Do not validate or persist hidden manual selections.
-    if (key %in% segment_keys && !isTRUE(values[[segment_question]] %in% c("1", "3"))) return(FALSE)
+    if (key %in% segment_keys && !isTRUE(values[[segment_parent[[key]]]] %in% c("1", "3"))) return(FALSE)
     all(vapply(parents(key), function(parent) identical(values[[parent]], "1"), logical(1)))
   }, logical(1))
   values[keep]
@@ -135,7 +144,9 @@ encode_answers <- function(values) {
     as.numeric(value)
   }), manual)
   # Only propagate a visible, answered long-axis screening question.
-  if (isTRUE(raw[[segment_question]] %in% c(2, 4))) raw[segment_keys] <- raw[[segment_question]]
+  for (stem in names(segment_groups)) {
+    if (isTRUE(raw[[stem]] %in% c(2, 4))) raw[segment_groups[[stem]]] <- raw[[stem]]
+  }
   # Apply the codebook's global visual EF codes when a required view is missing.
   absent <- sum(c(raw$vpel_visible, raw$papilar_visible) == 2, na.rm = TRUE)
   # A non-acquired view takes precedence over poor image quality.
@@ -329,7 +340,10 @@ export_dictionary <- function() {
   clinical$codigo[spec$key %in% window_keys] <- "1 = Sí | 2 = No visible / no evaluable | En blanco = Imagen no adquirida"
   clinical$notas[spec$key == "fevi_visual_global"] <- paste(clinical$notas[spec$key == "fevi_visual_global"],
     "Si no se adquirió alguna de las dos vistas necesarias, se deja en blanco.")
-  clinical$notas[spec$key == segment_question] <- paste(clinical$notas[spec$key == segment_question], segment_rule, sep = "\n")
+  for (stem in names(segment_groups)) {
+    i <- spec$key == stem
+    clinical$notas[i] <- paste(clinical$notas[i], segment_rule(stem), sep = "\n")
+  }
   clinical$origen[spec$key %in% segment_keys] <- "Manual (1 o 3) o automática (2 o 4) según Defectos segmentarios"
   rbind(meta, clinical)
 }
@@ -575,13 +589,13 @@ make_field <- function(question, key, saved, prefix) {
         tags$li(tags$strong(sub(": .*", ":", entry)), " ", sub("^[^:]+: ", "", entry))
       })))
   }
-  guidance <- if (key == segment_question) p(class = "segment_rule", segment_rule)
+  guidance <- if (key %in% names(segment_groups)) p(class = "segment_rule", segment_rule(key))
   field <- div(class = "clinical", field_control(question, key, saved, prefix), guidance, hint)
   required <- parents(key)
   if (!length(required)) return(field)
   condition <- paste(sprintf("input.%s%s === '1'", prefix, required), collapse = " && ")
   if (key %in% segment_keys) {
-    condition <- paste0(condition, sprintf(" && ['1','3'].includes(input.%s%s)", prefix, segment_question))
+    condition <- paste0(condition, sprintf(" && ['1','3'].includes(input.%s%s)", prefix, segment_parent[[key]]))
   }
   conditionalPanel(condition, field)
 }
@@ -983,9 +997,9 @@ output$screen <- renderUI({
       screen.dataset.advance = '1';
       screen.addEventListener('change', function(e){
         // Clear old manual findings when the evaluator switches to an automatic answer.
-        if (e.isTrusted && e.target.name && e.target.name.endsWith('_vpel_defectos_segmentarios') &&
+        if (e.isTrusted && e.target.name && /_(vpel|base)_defectos_segmentarios$/.test(e.target.name) &&
             ['2', '4'].includes(e.target.value)) {
-          screen.querySelectorAll('input[name*=_vpel_defecto_]:checked').forEach(function(radio) {
+          screen.querySelectorAll('input[name^=' + e.target.name.replace('defectos_segmentarios','defecto_') + ']:checked').forEach(function(radio) {
             radio.checked = false;
             radio.dispatchEvent(new Event('change', {bubbles: true}));
           });
@@ -1061,7 +1075,9 @@ observeEvent(input$check, {
     item <- questions[[key]]
     label <- if (value == "NE") "No evaluable" else if (length(item) == 2)
       names(item[[2]])[item[[2]] == value] else value
-    if (key == segment_question && value %in% c("2", "4")) label <- paste(label, "(se aplica a los cuatro segmentos)")
+    if (key %in% names(segment_groups) && value %in% c("2", "4")) {
+      label <- paste(label, sprintf("(se aplica a los %s segmentos)", segment_counts[[key]]))
+    }
     title <- spec[key, "section"]
     heading <- if (key %in% starts) review_heading(title)
     tagList(heading,
@@ -1153,16 +1169,20 @@ local({
   sample_values$vci_esp <- "20"
   sample_values$vci_ins <- "10"
   # Cover both manual paths, both automatic paths, and stale answers in a skipped view.
-  for (choice in as.character(1:4)) {
-    case <- sample_values
-    case[[segment_question]] <- choice
-    case[segment_keys] <- as.list(as.character(1:4))
-    manual_path <- choice %in% c("1", "3")
-    expected <- if (manual_path) 1:4 else rep(as.numeric(choice), 4)
-    stopifnot(sum(names(applicable(case)) %in% segment_keys) == 4 * manual_path,
-              all(unlist(encode_answers(applicable(case))[segment_keys]) == expected))
-    case$vpel_visible <- "not_acquired"
-    stopifnot(all(is.na(unlist(encode_answers(case)[c(segment_question, segment_keys)]))))
+  for (stem in names(segment_groups)) {
+    keys <- segment_groups[[stem]]
+    for (choice in as.character(1:4)) {
+      case <- sample_values
+      case[[stem]] <- choice
+      scores <- rep(1:4, length.out = length(keys))
+      case[keys] <- as.list(as.character(scores))
+      manual_path <- choice %in% c("1", "3")
+      expected <- if (manual_path) scores else rep(as.numeric(choice), length(keys))
+      stopifnot(sum(names(applicable(case)) %in% keys) == length(keys) * manual_path,
+                all(unlist(encode_answers(applicable(case))[keys]) == expected))
+      case[[sub("defectos_segmentarios", "visible", stem)]] <- "not_acquired"
+      stopifnot(all(is.na(unlist(encode_answers(case)[c(stem, keys)]))))
+    }
   }
   out <- encode_answers(sample_values)
   stopifnot(abs(out$vi_masa_estimada - 181.976) < 1e-7,
