@@ -197,7 +197,7 @@ encode_answers <- function(values) {
     if (identical(value, "NE")) return(999)
     as.numeric(value)
   }), manual)
-  # Only propagate a visible, answered long-axis screening question.
+  # Only propagate visible, answered screening questions.
   for (stem in names(segment_groups)) {
     if (isTRUE(raw[[stem]] %in% c(2, 4))) raw[segment_groups[[stem]]] <- raw[[stem]]
   }
@@ -255,8 +255,10 @@ local_store <- function(root) {
 }
 
 # Limit API calls to generated pilot filenames under the configured folder.
-dropbox_store <- function(config, perform = httr2::req_perform) {
+dropbox_store <- function(config, perform = httr2::req_perform, practice = FALSE) {
   folder <- if (isTRUE(config$app_folder)) "" else "/HU/CESPEd/Cardio/Tesis/pocus_data"
+  # Use a fixed subfolder. No browser input can select the storage path.
+  if (practice) folder <- paste0(folder, "/modo_prueba")
   path <- function(key) {
     stopifnot(grepl("^[a-zA-Z0-9_]+[.](json|xlsx)$", key))
     paste0(folder, "/", key)
@@ -306,6 +308,11 @@ dropbox_store <- function(config, perform = httr2::req_perform) {
     httr2::resp_check_status(response)
     if (action == "download" && endsWith(args$path, ".xlsx")) return(httr2::resp_body_raw(response))
     httr2::resp_body_json(response, check_type = FALSE, simplifyVector = FALSE)
+  }
+
+  # Initialize test storage only when an authenticated administrator enters it.
+  if (practice) {
+    call_api("create_folder_v2", list(path = folder, autorename = FALSE), allowed = "path/conflict/folder")
   }
 
   # Follow pagination without retrieving any submitted evaluation contents.
@@ -453,6 +460,7 @@ admin_ui <- function() {
   tagList(
     tags$section(
       h2("Seguimiento de evaluaciones"),
+      actionButton("enter_practice", "Modo de prueba", class = "practice_button"),
       div(class = "actions", actionButton("refresh", "Actualizar"),
           downloadButton("download_excel", "Descargar Excel", class = "btn-primary")),
       uiOutput("summary_panel"),
@@ -660,11 +668,13 @@ storage_label <- "Dropbox local"
 if (file.exists("private_config.rds")) {
   storage_label <- "Dropbox"
   storage <- dropbox_store(readRDS("private_config.rds"))
+  practice_factory <- function() dropbox_store(readRDS("private_config.rds"), practice = TRUE)
 } else {
   if (Sys.getenv("USERPROFILE") == "") {
     stop("Falta la configuración de almacenamiento del servidor.")
   }
   storage <- local_store(root)
+  practice_factory <- function() local_store(file.path(root, "modo_prueba"))
 }
 
 # Create a mobile-friendly control with no preselected clinical response.
@@ -768,6 +778,14 @@ section h2 {color:#086b65;line-height:1.35}
 .segment_rule > div + div {border-top:1px solid #d4e8e5}
 .segment_rule strong {color:#08635e}
 @media(max-width:360px){.segment_rule > div {grid-template-columns:1fr;gap:2px}}
+.practice_button,.practice_button:hover{color:#713704;background:#fff1d6;border:1px solid #dd963e;font-weight:600}
+/* Keep the test label visible even when the questionnaire scrolls past the account controls. */
+#account_bar:has(.practice_bar)::before{content:"MODO DE PRUEBA";position:fixed;top:0;right:10px;z-index:1030;background:#873e06;color:white;border-radius:0 0 8px 8px;letter-spacing:.6px;font-size:12px;font-weight:700;padding:5px 12px;pointer-events:none}
+#account_bar:has(.practice_bar) ~ #screen section{scroll-margin-top:34px}
+.practice_bar{background:#fff3dc;border:1px solid #e5ad61;border-radius:12px;padding:10px 14px;color:#673200;box-shadow:0 3px 8px #64420015}
+.practice_bar p{margin:3px 0;font-size:14px}
+.practice_bar .btn{margin-right:6px;min-height:40px}
+.practice_ids{max-height:180px;overflow:auto;line-height:1.7}
 </style>
 
 ```{r pilot, echo=FALSE}
@@ -779,7 +797,20 @@ reader_name <- reactiveVal(NULL)
 reader_parts <- reactiveVal(NULL)
 owner <- reactiveVal(NULL)
 is_admin <- reactive(identical(account(), "administrador"))
-require_admin <- function() req(isTRUE(is_admin()))
+# Keep the study dashboard and its handlers unavailable during simulation.
+practice_store <- reactiveVal(NULL)
+in_practice <- reactive(is_admin() && !is.null(practice_store()))
+require_admin <- function() req(isTRUE(is_admin()), !in_practice())
+require_practice <- function() req(isTRUE(in_practice()))
+# All reader operations use this router. An administrator never acts as a live reader.
+reader_store <- function() {
+  if (is_admin()) {
+    require_practice()
+    return(practice_store())
+  }
+  req(account() %in% paste0("evaluador", 1:3))
+  storage
+}
 failed_until <- 0
 attempts <- 0L
 
@@ -811,12 +842,13 @@ observeEvent(input$login, {
   }
   id <- match(user, paste0("evaluador", 1:3))
   profile <- safe_storage(storage$read(profile_key(id)))
-  if (!is.null(profile)) resume_reader(id, profile)
   account(user)
+  if (!is.null(profile)) resume_reader(id, profile)
 })
 
 # Drop authorization immediately, then start a clean browser session.
 observeEvent(input$logout, {
+  practice_store(NULL)
   account(NULL)
   owner(NULL)
   reader_name(NULL)
@@ -827,6 +859,11 @@ observeEvent(input$logout, {
 })
 output$account_bar <- renderUI({
   req(account())
+  if (in_practice()) return(div(class = "practice_bar",
+    strong(if (is.null(owner())) "Panel de pruebas" else paste("Simulación · Evaluador", owner())),
+    p("Usa solo datos ficticios. Estas evaluaciones no forman parte del estudio."),
+    if (!is.null(owner())) actionButton("practice_home", "Panel de pruebas"),
+    actionButton("leave_practice", "Volver al administrador"), actionButton("logout", "Cerrar sesión")))
   div(class = "actions", strong(if (is_admin()) "Administrador" else
     paste("Evaluador", match(account(), paste0("evaluador", 1:3)))),
     actionButton("logout", "Cerrar sesión"))
@@ -1010,7 +1047,7 @@ observe({
   id <- req(owner())
   req(is.null(active()))
   invalidateLater(15000, session)
-  keys <- safe_storage(storage$files())
+  keys <- safe_storage(reader_store()$files())
   req(!"restableciendo.json" %in% keys)
   done <- substr(grep(paste0("^", id, "_SWP[0-9]{3}[.]json$"), keys, value = TRUE), 3, 8)
   returned <- grep(paste0("^", id, "_draft_SWP[0-9]{3}[.]json$"), keys, value = TRUE)
@@ -1020,7 +1057,7 @@ observe({
 # A deleted draft must not be recreated by an open browser after a reset.
 draft_saved <- reactiveVal(FALSE)
 can_continue <- function() {
-  keys <- safe_storage(storage$files())
+  keys <- safe_storage(reader_store()$files())
   if ("restableciendo.json" %in% keys || path_for(isolate(active())$exam$id_archivo) %in% keys) return(FALSE)
   if (isolate(draft_saved()) && !draft_path() %in% keys) {
     active(NULL)
@@ -1047,7 +1084,7 @@ safe_storage <- function(operation) {
 path_for <- function(name) paste0(owner(), "_", name, ".json")
 completed <- reactiveVal(character())
 list_completed <- function(id) {
-  keys <- safe_storage(storage$files())
+  keys <- safe_storage(reader_store()$files())
   selected <- grep(paste0("^", id, "_SWP[0-9]{3}[.]json$"), keys, value = TRUE)
   substr(selected, 3, 8)
 }
@@ -1055,7 +1092,7 @@ list_completed <- function(id) {
 # Use fresh input identifiers whenever an examination opens.
 start_exam <- function(exam, answers = list(), seconds = 0, draft_key = path_for("draft_account")) {
   draft_saved(length(answers) > 0)
-  exam$tipo_acceso <- "evaluador"
+  exam$tipo_acceso <- if (in_practice()) "prueba" else "evaluador"
   # Preserve compound names exactly as supplied, independently of the account ID.
   exam$nombres_evaluador <- reader_parts()$first
   exam$apellidos_evaluador <- reader_parts()$last
@@ -1079,7 +1116,7 @@ resume_reader <- function(id, profile) {
   reader_name(paste(profile$first, profile$last))
   existing <- list_completed(id)
   key <- paste0(id, "_draft_account.json")
-  record <- if (key %in% safe_storage(storage$files())) safe_storage(storage$read(key)) else NULL
+  record <- if (key %in% safe_storage(reader_store()$files())) safe_storage(reader_store()$read(key)) else NULL
   completed(existing)
   owner(id)
   if (!is.null(record) && !record$exam$id_archivo %in% existing) {
@@ -1109,8 +1146,8 @@ observeEvent(input$enter, {
   # Create once. If another device saved first, use the account's verified copy.
   key <- profile_key(id)
   profile <- list(id = id, first = first, last = last)
-  safe_storage(storage$write(key, profile, replace = FALSE))
-  resume_reader(id, safe_storage(storage$read(key)))
+  safe_storage(reader_store()$write(key, profile, replace = FALSE))
+  resume_reader(id, safe_storage(reader_store()$read(key)))
 })
 observeEvent(input$open, {
   req(owner(), is.null(active()))
@@ -1122,15 +1159,165 @@ observeEvent(input$open, {
   }
   # Only the assigned reader can reach the approved copy through the normal ID check.
   key <- path_for(paste0("draft_", exam$id_archivo))
-  keys <- safe_storage(storage$files())
+  keys <- safe_storage(reader_store()$files())
   req(!"restableciendo.json" %in% keys, !path_for(exam$id_archivo) %in% keys)
   if (key %in% keys) {
-    draft <- req(safe_storage(storage$read(key)))
+    draft <- req(safe_storage(reader_store()$read(key)))
     req(identical(draft$exam$id_archivo, exam$id_archivo))
     start_exam(exam, draft$answers, draft$seconds, key)
   } else {
     start_exam(exam)
   }
+})
+
+# Show simulation controls only inside an authenticated administrator session.
+practice_ui <- function() {
+  tagList(tags$section(h2("Realizar evaluación de prueba"),
+    selectInput("practice_id", "Simular evaluador", c("Evaluador 1 · SWP001–SWP080" = "1",
+      "Evaluador 2 · SWP081–SWP160" = "2", "Evaluador 3 · SWP161–SWP240" = "3"), selectize = FALSE),
+    actionButton("simulate", "Abrir como evaluador", class = "btn-primary")),
+    tags$section(h2("Base de prueba"), uiOutput("practice_summary"),
+      p("Genera hasta seis ejemplos con mediciones, hallazgos y vistas omitidas. Se conservan los borradores y las evaluaciones existentes."),
+      actionButton("generate_practice", "Generar datos ficticios"),
+      downloadButton("practice_excel", "Descargar base de prueba", class = "btn-primary"),
+      hr(), actionButton("reset_practice", "Restablecer pruebas", class = "btn-danger")))
+}
+practice_refresh <- reactiveVal(0L)
+reset_requested <- reactiveVal(FALSE)
+practice_desk <- function() {
+  require_practice()
+  req(is.null(owner()))
+  practice_store()
+}
+observeEvent(input$enter_practice, {
+  require_admin()
+  req(is.null(owner()))
+  pending_reset(NULL)
+  pending_return(NULL)
+  practice_store(safe_storage(practice_factory()))
+})
+
+# Clear simulated session state without clearing any saved drafts.
+exit_simulation <- function(leave) {
+  require_practice()
+  removeModal()
+  reset_requested(FALSE)
+  active(NULL)
+  review(NULL)
+  owner(NULL)
+  reader_name(NULL)
+  reader_parts(NULL)
+  completed(character())
+  returned_codes(character())
+  revision(revision() + 1L)
+  if (leave) practice_store(NULL)
+}
+observeEvent(input$practice_home, exit_simulation(FALSE))
+observeEvent(input$leave_practice, exit_simulation(TRUE))
+observeEvent(input$simulate, {
+  practice_desk()
+  req(input$practice_id %in% as.character(1:3))
+  id <- as.integer(input$practice_id)
+  resume_reader(id, list(id = id, first = "Prueba", last = paste("Evaluador", id)))
+})
+output$practice_summary <- renderUI({
+  store <- practice_desk()
+  practice_refresh()
+  invalidateLater(10000, session)
+  data <- safe_storage(status_table(store))
+  used <- data[data$state != "Pendiente", ]
+  tagList(summary_panel(list(data = data, stamp = format(Sys.time(), "%H:%M:%S", tz = "UTC"))),
+    if (nrow(used)) div(class = "practice_ids", lapply(seq_len(nrow(used)), function(i)
+      div(strong(used$code[i]), paste("·", used$state[i])))))
+})
+
+# Use the same workbook schema and calculation path for fictional records.
+output$practice_excel <- downloadHandler(
+  filename = function() {
+    practice_desk()
+    paste0("PRUEBA_pocus_", Sys.Date(), ".xlsx")
+  },
+  contentType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  content = function(file) export_workbook(practice_desk(), file)
+)
+practice_example <- function(code, id, scenario) {
+  exam <- identify_exam(code, id)
+  stopifnot(!is.null(exam))
+  exam$tipo_acceso <- "prueba"
+  exam$etiqueta_evaluador <- exam$apellidos_evaluador <- paste("Evaluador", id)
+  exam$nombres_evaluador <- "Prueba"
+  exam$nombre_evaluador <- paste("Prueba", exam$etiqueta_evaluador)
+  # Start with visible windows, negative findings and plausible synthetic measurements.
+  values <- setNames(as.list(rep("1", length(manual))), manual)
+  values[spec$key[spec$type == "finding"]] <- "2"
+  values <- modifyList(values, list(vd_diast = "29", septum_vi_diast = "10", vi_ddiast = "50",
+    pp_vi_diast = "10", raiz_ao = "31", vi_dsist = "30", ai_ap_sist = "35", vci_esp = "20", vci_ins = "8"))
+  if (scenario == 2) values <- modifyList(values, list(vi_dsist = "42", fevi_visual_vpel = "2",
+    fevi_visual_papilar = "2", fevi_visual_global = "2", vpel_defectos_segmentarios = "1",
+    vpel_defecto_anteroseptal_basal = "1"))
+  if (scenario == 3) values[names(color_groups)] <- "2"
+  if (scenario == 4) values <- modifyList(values, list(vci_visible = "not_acquired", vi_ddiast = "NE",
+    base_defectos_segmentarios = "4", gv_visible = "2"))
+  if (scenario == 5) values <- modifyList(values, list(vpel_va_esclerocalcificacion = "1",
+    base_vm_calcificacion_anular = "3", base_vm_regurgitacion = "1", vci_ins = "15"))
+  if (scenario == 6) values <- modifyList(values, list(papilar_visible = "not_acquired",
+    vpel_derrame = "1", vpel_cantidad = "7", apical_defectos_segmentarios = "4"))
+  c(exam, encode_answers(values), list(tiempo_interpretacion_min = 2 + scenario / 4, fecha_guardado = Sys.time()))
+}
+observeEvent(input$generate_practice, {
+  store <- practice_desk()
+  count <- 0L
+  withProgress(message = "Generando pruebas", {
+    data <- safe_storage(status_table(store))
+    for (i in 1:6) {
+      id <- ceiling(i / 2)
+      # Reserve one POCUS and one transthoracic example per reader when available.
+      eligible <- data$evaluator == id & data$state == "Pendiente" &
+        ((seq_len(240) %% 4 == 0) == (i %% 2 == 0))
+      code <- tail(data$code[eligible], 1)
+      if (length(code)) {
+        req(!"restableciendo.json" %in% safe_storage(store$files()))
+        record <- practice_example(code, id, i)
+        if (safe_storage(store$write(paste0(id, "_", code, ".json"), record, replace = FALSE))) count <- count + 1L
+      }
+      incProgress(1 / 6)
+    }
+  })
+  practice_refresh(practice_refresh() + 1L)
+  showNotification(paste("Evaluaciones ficticias generadas", count))
+})
+
+# Delete only version-checked records from the fixed practice folder.
+observeEvent(input$reset_practice, {
+  practice_desk()
+  reset_requested(TRUE)
+  showModal(modalDialog(title = "¿Restablecer las pruebas?",
+    p("Se eliminarán las evaluaciones ficticias, los borradores y las solicitudes de prueba. La base del estudio seguirá intacta."),
+    footer = tagList(actionButton("cancel_practice", "Cancelar"),
+      actionButton("confirm_practice", "Borrar solo las pruebas", class = "btn-danger"))))
+})
+observeEvent(input$cancel_practice, {
+  practice_desk()
+  reset_requested(FALSE)
+  removeModal()
+})
+clear_practice <- function() {
+  store <- practice_desk()
+  lock <- "restableciendo.json"
+  stopifnot(store$write(lock, list(at = Sys.time()), replace = FALSE))
+  on.exit(store$remove(lock))
+  versions <- store$versions()
+  for (key in active_keys(names(versions))) store$remove_version(key, versions[[key]])
+  stopifnot(!length(active_keys(store$files())))
+}
+observeEvent(input$confirm_practice, {
+  practice_desk()
+  req(reset_requested())
+  reset_requested(FALSE)
+  removeModal()
+  safe_storage(clear_practice())
+  practice_refresh(practice_refresh() + 1L)
+  showNotification("Se restablecieron las pruebas.")
 })
 
 # Tell browsers which fields are credentials and which are personal names.
@@ -1158,7 +1345,8 @@ output$screen <- renderUI({
     autofill(textInput("username", "Usuario"), "username"),
     autofill(passwordInput("password", "Contraseña"), "current-password"),
     actionButton("login", "Iniciar sesión", class = "btn-primary")))
-  if (is_admin()) return(admin_ui())
+  if (in_practice() && is.null(owner())) return(practice_ui())
+  if (is_admin() && !in_practice()) return(admin_ui())
   if (is.null(owner())) return(tags$section(
     h2("Datos del evaluador"),
     p("Escribe tu nombre y apellidos una sola vez. Se guardarán en tu cuenta y se incluirán en cada evaluación."),
@@ -1284,7 +1472,7 @@ observe({
   invalidateLater(5000, session)
   if (!can_continue()) return()
   draft <- list(exam = current$exam, answers = values, seconds = isolate(elapsed()))
-  ok <- tryCatch(storage$write(draft_path(), draft), error = function(e) FALSE)
+  ok <- tryCatch(reader_store()$write(draft_path(), draft), error = function(e) FALSE)
   if (ok) draft_saved(TRUE)
   output$draft_status <- renderText(if (ok) "Borrador guardado" else "Error al guardar. Reintentando…")
 })
@@ -1314,7 +1502,7 @@ observeEvent(input$check, {
     tagList(heading,
             p(strong(item[[1]]), " — ", label))
   })
-  showModal(modalDialog(title = paste("Revisar", current$exam$id_archivo),
+  showModal(modalDialog(title = paste(if (in_practice()) "PRUEBA · Revisar" else "Revisar", current$exam$id_archivo),
     p(sprintf("Tiempo de interpretación · %.2f min", elapsed() / 60)), rows,
     footer = tagList(actionButton("edit", "Volver"), actionButton("submit", "Enviar y cerrar",
                                                                   class = "btn-primary"))))
@@ -1333,18 +1521,18 @@ observeEvent(input$submit, {
   target <- path_for(current$exam$id_archivo)
   record <- c(current$exam, encode_answers(values),
               list(tiempo_interpretacion_min = elapsed() / 60, fecha_guardado = Sys.time()))
-  if (!safe_storage(storage$write(target, record, replace = FALSE))) {
+  if (!safe_storage(reader_store()$write(target, record, replace = FALSE))) {
     showNotification("El estudio ya está registrado. Recargue la página.", type = "error")
     return()
   }
   completed(c(completed(), current$exam$id_archivo))
-  tryCatch(storage$remove(draft_path()), error = function(e)
+  tryCatch(reader_store()$remove(draft_path()), error = function(e)
     showNotification("Enviado. No se pudo eliminar el borrador.", type = "warning"))
   active(NULL)
   review(NULL)
   removeModal()
   revision(revision() + 1)
-  showNotification("Evaluación enviada")
+  showNotification(if (in_practice()) "Evaluación de prueba enviada" else "Evaluación enviada")
 })
 
 # Queue a correction for the administrator without reopening any results.
@@ -1358,8 +1546,8 @@ observeEvent(input$request, {
   }
   request <- list(id_archivo = code, id_evaluador = owner(),
                   nombre_evaluador = reader_name(), fecha = Sys.time())
-  req(!"restableciendo.json" %in% safe_storage(storage$files()))
-  req(safe_storage(storage$write(path_for(paste0("correction_", code)), request)))
+  req(!"restableciendo.json" %in% safe_storage(reader_store()$files()))
+  req(safe_storage(reader_store()$write(path_for(paste0("correction_", code)), request)))
   showNotification("Solicitud registrada para administración")
 })
 ```
@@ -1662,6 +1850,43 @@ local({
   stopifnot(nrow(readxl::read_excel(workbook)) == 0)
   message("Empty workbook passed.")
 
+  # Use the same identifier in both stores and verify byte-for-byte study isolation.
+  before_practice <- store$versions()
+  testServer(server, {
+    session$setInputs(username = "evaluador1", password = "test1", login = 1)
+    session$setInputs(enter_practice = 1, generate_practice = 1, confirm_practice = 1)
+    stopifnot(!in_practice(), is.null(practice_store()))
+  })
+  testServer(server, {
+    session$setInputs(username = "administrador", password = "test4", login = 1)
+    session$setInputs(enter_practice = 1)
+    stopifnot(in_practice(), inherits(try(require_admin(), silent = TRUE), "try-error"))
+    fake <- practice_desk()
+    session$setInputs(practice_id = "1", simulate = 1)
+    session$setInputs(code = "SWP081", open = 1)
+    stopifnot(is.null(active()))
+    session$setInputs(code = "SWP004", open = 2)
+    stopifnot(active()$exam$tipo_acceso == "prueba")
+    values <- sample_values
+    names(values) <- paste0(active()$prefix, names(values))
+    do.call(session$setInputs, values)
+    session$setInputs(check = 1)
+    session$setInputs(submit = 1)
+    stopifnot(fake$read("1_SWP004.json")$tipo_acceso == "prueba")
+    session$setInputs(practice_home = 1)
+    session$setInputs(generate_practice = 1)
+    output_file <- tempfile(fileext = ".xlsx")
+    export_workbook(practice_desk(), output_file)
+    sheet <- readxl::read_excel(output_file)
+    stopifnot(nrow(sheet) == 7, all(sheet$tipo_acceso == "prueba"), "SWP240" %in% sheet$id_archivo,
+              identical(before_practice, storage$versions()))
+    session$setInputs(reset_practice = 1)
+    session$setInputs(confirm_practice = 1)
+    stopifnot(!length(active_keys(fake$files())), identical(before_practice, storage$versions()))
+    session$setInputs(leave_practice = 1)
+    stopifnot(!in_practice(), is_admin(), is.null(owner()))
+  })
+  message("Practice isolation, generation, submission, export and reset passed.")
   # Use isolated storage for every reset test, including backup and permission failures.
   testServer(server, {
     session$setInputs(username = "evaluador1", password = "test1", login = 1)
