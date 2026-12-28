@@ -51,7 +51,7 @@ manual <- spec$key[spec$type != "calc"]
 # Only acquisition windows can be missing. The two valve controls stay binary.
 window_keys <- paste0(c("vpel", "gv", "base", "papilar", "apical", "vci"), "_visible")
 stopifnot(all(window_keys %in% manual))
-segment_stems <- c("vpel_defectos_segmentarios", "base_defectos_segmentarios", "papilar_defectos_segmentarios")
+segment_stems <- c("vpel_defectos_segmentarios", "base_defectos_segmentarios", "papilar_defectos_segmentarios", "apical_defectos_segmentarios")
 questions <- setNames(lapply(manual, function(key) {
   item <- spec[key, ]
   label <- paste0(item$title, if (item$type == "mm") " (mm)" else "")
@@ -114,12 +114,13 @@ parents <- function(key) {
 segment_groups <- list(
   vpel_defectos_segmentarios = grep("^vpel_defecto_", manual, value = TRUE),
   base_defectos_segmentarios = grep("^base_defecto_", manual, value = TRUE),
-  papilar_defectos_segmentarios = grep("^papilar_defecto_", manual, value = TRUE)
+  papilar_defectos_segmentarios = grep("^papilar_defecto_", manual, value = TRUE),
+  apical_defectos_segmentarios = grep("^apical_defecto_", manual, value = TRUE)
 )
-stopifnot(identical(names(segment_groups), segment_stems), all(lengths(segment_groups) == c(4, 6, 6)), all(names(segment_groups) %in% manual))
+stopifnot(identical(names(segment_groups), segment_stems), all(lengths(segment_groups) == c(4, 6, 6, 4)), all(names(segment_groups) %in% manual))
 segment_keys <- unlist(segment_groups, use.names = FALSE)
 segment_parent <- setNames(rep(names(segment_groups), lengths(segment_groups)), segment_keys)
-segment_counts <- setNames(c("cuatro", "seis", "seis"), names(segment_groups))
+segment_counts <- setNames(c("cuatro", "seis", "seis", "cuatro"), names(segment_groups))
 # Share the same instructions across the form and the Excel dictionary.
 segment_steps <- function(stem) {
   count <- segment_counts[[stem]]
@@ -1157,7 +1158,7 @@ output$screen <- renderUI({
       screen.dataset.advance = '1';
       screen.addEventListener('change', function(e){
         // Clear old manual findings when the evaluator switches to an automatic answer.
-        if (e.isTrusted && e.target.name && /_(vpel|base|papilar)_defectos_segmentarios$/.test(e.target.name) &&
+        if (e.isTrusted && e.target.name && /_(vpel|base|papilar|apical)_defectos_segmentarios$/.test(e.target.name) &&
             ['2', '4'].includes(e.target.value)) {
           screen.querySelectorAll('input[name^=' + e.target.name.replace('defectos_segmentarios','defecto_') + ']:checked').forEach(function(radio) {
             radio.checked = false;
